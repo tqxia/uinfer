@@ -1,0 +1,22 @@
+[package]
+name = "uinfer-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "uinfer_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uinfer_serve"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+uinfer-core = { path = "../core" }
+uinfer-engine = { path = "../engine" }
