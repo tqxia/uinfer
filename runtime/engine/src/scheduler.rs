@@ -1,4 +1,4 @@
-//! Continuous-batching scheduler with interleaved chunked prefill and hole-free active-slot decode.
+//! Continuous-batching scheduler with round-robin chunked prefill and hole-free active-slot decode.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -128,6 +128,7 @@ pub struct Scheduler<B: BatchBackend> {
     slots: Vec<Option<SlotEntry>>,
     ever_used: Vec<bool>,
     queue: VecDeque<PendingRequest>,
+    next_prefill_slot: usize,
     decodes_since_prefill: usize,
 }
 
@@ -149,6 +150,7 @@ impl<B: BatchBackend> Scheduler<B> {
             slots: (0..num_slots).map(|_| None).collect(),
             ever_used: vec![false; num_slots],
             queue: VecDeque::new(),
+            next_prefill_slot: 0,
             decodes_since_prefill: 0,
         }
     }
@@ -224,9 +226,18 @@ impl<B: BatchBackend> Scheduler<B> {
         self.reap_cancelled();
         self.admit_waiting();
 
-        let prefill_slot = self.slots.iter().position(|s| {
-            matches!(s, Some(SlotEntry { phase: SlotPhase::Prefilling { .. }, .. }))
-        });
+        // Start after the last served slot so a newly refilled slot cannot monopolize prefill.
+        let prefill_slot = (self.next_prefill_slot..self.slots.len())
+            .chain(0..self.next_prefill_slot)
+            .find(|&i| {
+                matches!(
+                    self.slots[i],
+                    Some(SlotEntry {
+                        phase: SlotPhase::Prefilling { .. },
+                        ..
+                    })
+                )
+            });
         let has_decode = self.slots.iter().any(|s| {
             matches!(s, Some(SlotEntry { phase: SlotPhase::Decoding { .. }, .. }))
         });
@@ -242,7 +253,9 @@ impl<B: BatchBackend> Scheduler<B> {
 
         if run_prefill {
             self.decodes_since_prefill = 0;
-            self.run_prefill_chunk(prefill_slot.unwrap())?;
+            let slot = prefill_slot.unwrap();
+            self.run_prefill_chunk(slot)?;
+            self.next_prefill_slot = (slot + 1) % self.slots.len();
         } else {
             self.decodes_since_prefill += 1;
             self.run_decode_batch()?;
@@ -447,6 +460,7 @@ mod tests {
         max_batch: usize,
         max_context: usize,
         max_prefill: usize,
+        prefill_calls: Vec<usize>,
         decode_calls: Vec<Vec<usize>>,
         resets: Vec<usize>,
     }
@@ -457,6 +471,7 @@ mod tests {
                 max_batch,
                 max_context: 128,
                 max_prefill: 4,
+                prefill_calls: Vec::new(),
                 decode_calls: Vec::new(),
                 resets: Vec::new(),
             }
@@ -482,7 +497,8 @@ mod tests {
             self.resets.push(slot);
             Ok(())
         }
-        fn step_slot(&mut self, _slot: usize, _tokens: &[i64]) -> Result<usize> {
+        fn step_slot(&mut self, slot: usize, _tokens: &[i64]) -> Result<usize> {
+            self.prefill_calls.push(slot);
             Ok(1)
         }
         fn step_decode_slots(&mut self, slots: &[usize], _tokens: &[i64]) -> Result<usize> {
@@ -499,31 +515,124 @@ mod tests {
         }
     }
 
+    fn mock_scheduler(slots: usize) -> Scheduler<MockBackend> {
+        Scheduler::new(
+            MockBackend::new(slots),
+            None,
+            vec![999],
+            SchedulerConfig::default(),
+            Arc::new(EngineMetrics::default()),
+        )
+    }
+
+    fn submit(
+        sched: &mut Scheduler<MockBackend>,
+        prompt_len: usize,
+        max_tokens: usize,
+    ) -> mpsc::UnboundedReceiver<GenerateEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        sched
+            .submit(PendingRequest {
+                request: GenerateRequest {
+                    prompt_tokens: vec![1; prompt_len],
+                    max_tokens,
+                    sampling: SamplingParams::default(),
+                    stop_strings: vec![],
+                    stop_token_ids: vec![],
+                    ignore_eos: false,
+                },
+                tx,
+            })
+            .unwrap();
+        rx
+    }
+
+    #[test]
+    fn continuous_arrivals_cannot_starve_an_admitted_request() {
+        let mut sched = mock_scheduler(2);
+        let mut waiting = submit(&mut sched, 1, 1);
+        // Refill the slot that just finished before every scheduling decision.
+        for _ in 0..50 {
+            let next = submit(&mut sched, 1, 1);
+            assert!(sched.step().unwrap());
+            assert!(matches!(
+                waiting.try_recv(),
+                Ok(GenerateEvent::Finished { .. })
+            ));
+            waiting = next;
+        }
+        assert!(sched.step().unwrap());
+        assert!(matches!(
+            waiting.try_recv(),
+            Ok(GenerateEvent::Finished { .. })
+        ));
+        assert!(!sched.has_work());
+    }
+
+    #[test]
+    fn mixed_length_prompts_rotate_after_each_chunk() {
+        let mut sched = mock_scheduler(3);
+        // The mock backend allows four tokens per chunk.
+        let _long = submit(&mut sched, 9, 1);
+        let _short = submit(&mut sched, 1, 1);
+        let _medium = submit(&mut sched, 5, 1);
+
+        for _ in 0..6 {
+            assert!(sched.step().unwrap());
+        }
+        assert_eq!(sched.backend.prefill_calls, [0, 1, 2, 0, 2, 0]);
+        assert!(!sched.has_work());
+    }
+
+    #[test]
+    fn rotation_skips_cancelled_slots_and_includes_replacements() {
+        let mut sched = mock_scheduler(3);
+        let _first = submit(&mut sched, 12, 1);
+        let cancelled = submit(&mut sched, 8, 1);
+        let _third = submit(&mut sched, 12, 1);
+
+        // Give each slot a chunk, then advance to slot 1 again.
+        for _ in 0..4 {
+            assert!(sched.step().unwrap());
+        }
+        drop(cancelled);
+        assert!(sched.step().unwrap());
+        assert_eq!(sched.backend.prefill_calls, [0, 1, 2, 0, 2]);
+
+        let _replacement = submit(&mut sched, 1, 1);
+        for _ in 0..3 {
+            assert!(sched.step().unwrap());
+        }
+        assert_eq!(sched.backend.prefill_calls, [0, 1, 2, 0, 2, 0, 1, 2]);
+        assert_eq!(sched.backend.resets, [1]);
+        assert!(!sched.has_work());
+    }
+
+    #[test]
+    fn decode_steps_preserve_the_next_prefill_turn() {
+        let mut sched = mock_scheduler(3);
+        let _decoding = submit(&mut sched, 1, 3);
+        let _long = submit(&mut sched, 8, 1);
+        let _short = submit(&mut sched, 1, 1);
+
+        // The default policy runs one decode between prefill chunks.
+        for _ in 0..4 {
+            assert!(sched.step().unwrap());
+        }
+        assert_eq!(sched.backend.prefill_calls, [0, 1]);
+        assert_eq!(sched.backend.decode_calls, [vec![0], vec![0]]);
+        assert!(sched.step().unwrap());
+        assert!(sched.step().unwrap());
+        assert_eq!(sched.backend.prefill_calls, [0, 1, 2, 1]);
+        assert!(!sched.has_work());
+    }
+
     #[test]
     fn hole_free_active_slot_decode_and_slot_reuse() {
-        let backend = MockBackend::new(4);
-        let metrics = Arc::new(EngineMetrics::default());
-        let mut sched = Scheduler::new(backend, None, vec![999], SchedulerConfig::default(), metrics);
-
-        let (tx0, mut rx0) = mpsc::unbounded_channel();
-        let (tx1, mut rx1) = mpsc::unbounded_channel();
-        let (tx2, mut rx2) = mpsc::unbounded_channel();
-
-        for (tx, max_tok) in [(tx0, 6), (tx1, 1), (tx2, 6)] {
-            sched
-                .submit(PendingRequest {
-                    request: GenerateRequest {
-                        prompt_tokens: vec![1, 2],
-                        max_tokens: max_tok,
-                        sampling: SamplingParams::default(),
-                        stop_strings: vec![],
-                        stop_token_ids: vec![],
-                        ignore_eos: false,
-                    },
-                    tx,
-                })
-                .unwrap();
-        }
+        let mut sched = mock_scheduler(4);
+        let mut rx0 = submit(&mut sched, 2, 6);
+        let mut rx1 = submit(&mut sched, 2, 1);
+        let mut rx2 = submit(&mut sched, 2, 6);
 
         while sched.step().unwrap() {}
         // Slot 1 finishes after prefill (max_tokens=1), leaving slots [0, 2] active!
