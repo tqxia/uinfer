@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+use crate::cuda::ctx::CudaCtx;
 use crate::cuda::ffi::{self, check_cudart, CudaMemcpyKind, CUDA_HOST_ALLOC_DEFAULT};
 use crate::error::{Error, ErrorKind, Result};
 
@@ -31,6 +32,12 @@ impl GpuBuffer {
         Ok(buf)
     }
 
+    pub(crate) fn alloc_zeroed_on(ctx: &CudaCtx, bytes: usize) -> Result<Self> {
+        let buf = Self::alloc(bytes)?;
+        buf.zero_all_on(ctx)?;
+        Ok(buf)
+    }
+
     pub fn from_host_bytes(data: &[u8]) -> Result<Self> {
         let buf = Self::alloc(data.len())?;
         buf.copy_from_host(0, data)?;
@@ -55,6 +62,18 @@ impl GpuBuffer {
     }
 
     pub fn zero_range(&self, byte_offset: usize, bytes: usize) -> Result<()> {
+        self.zero_range_impl(byte_offset, bytes, None)
+    }
+
+    pub(crate) fn zero_all_on(&self, ctx: &CudaCtx) -> Result<()> {
+        self.zero_range_on(ctx, 0, self.bytes)
+    }
+
+    pub(crate) fn zero_range_on(&self, ctx: &CudaCtx, offset: usize, bytes: usize) -> Result<()> {
+        self.zero_range_impl(offset, bytes, Some(ctx))
+    }
+
+    fn zero_range_impl(&self, byte_offset: usize, bytes: usize, ctx: Option<&CudaCtx>) -> Result<()> {
         if byte_offset.checked_add(bytes).is_none_or(|end| end > self.bytes) {
             return Err(Error::with_kind(
                 ErrorKind::InvalidInput,
@@ -68,7 +87,15 @@ impl GpuBuffer {
             return Ok(());
         }
         let dst = unsafe { self.ptr.cast::<u8>().add(byte_offset).cast::<c_void>() };
-        check_cudart(unsafe { ffi::cudaMemset(dst, 0, bytes) }, "cudaMemset")
+        match ctx {
+            // The session stream is nonblocking. Queue clears on that same stream
+            // so the next forward pass observes a fully reset slot.
+            Some(ctx) => check_cudart(
+                unsafe { ffi::cudaMemsetAsync(dst, 0, bytes, ctx.stream()) },
+                "cudaMemsetAsync",
+            ),
+            None => check_cudart(unsafe { ffi::cudaMemset(dst, 0, bytes) }, "cudaMemset"),
+        }
     }
 
     pub fn copy_from_host(&self, byte_offset: usize, src: &[u8]) -> Result<()> {

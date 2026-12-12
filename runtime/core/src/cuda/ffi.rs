@@ -46,6 +46,12 @@ extern "C" {
     pub fn cudaHostAlloc(host_ptr: *mut *mut c_void, size: usize, flags: u32) -> i32;
     pub fn cudaFreeHost(host_ptr: *mut c_void) -> i32;
     pub fn cudaMemset(dev_ptr: *mut c_void, value: i32, count: usize) -> i32;
+    pub fn cudaMemsetAsync(
+        dev_ptr: *mut c_void,
+        value: i32,
+        count: usize,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn cudaMemcpy(
         dst: *mut c_void,
         src: *const c_void,

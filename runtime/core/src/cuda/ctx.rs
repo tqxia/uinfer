@@ -259,6 +259,9 @@ impl CudaCtx {
             ));
         }
 
+        // A previous step may still be copying from these pinned buffers.
+        // Stream order covers device work, but the CPU writes below can run ahead.
+        self.sync()?;
         self.h_input_ids.copy_from_slice(&input_ids[..total])?;
         self.h_positions.copy_from_slice(&positions[..total])?;
         self.h_kv_lens.copy_from_slice(&kv_lens[..batch])?;

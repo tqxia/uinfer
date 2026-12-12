@@ -236,8 +236,8 @@ impl Qwen3Executor {
         let mut kv_states = Vec::with_capacity(cfg.num_layers);
         let mut total_state_bytes = 0usize;
         for _ in 0..cfg.num_layers {
-            let k_cache = GpuBuffer::alloc_zeroed(scfg.max_batch * kv_slot_bytes)?;
-            let v_cache = GpuBuffer::alloc_zeroed(scfg.max_batch * kv_slot_bytes)?;
+            let k_cache = GpuBuffer::alloc_zeroed_on(&ctx, scfg.max_batch * kv_slot_bytes)?;
+            let v_cache = GpuBuffer::alloc_zeroed_on(&ctx, scfg.max_batch * kv_slot_bytes)?;
             total_state_bytes += k_cache.bytes() + v_cache.bytes();
             kv_states.push(KvLayerState { k_cache, v_cache });
         }
@@ -289,16 +289,16 @@ impl ModelExecutor for Qwen3Executor {
     fn reset_slot(&mut self, slot: usize) -> Result<()> {
         let sb = self.rt.kv_slot_bytes;
         for kv in &self.rt.kv_states {
-            kv.k_cache.zero_range(slot * sb, sb)?;
-            kv.v_cache.zero_range(slot * sb, sb)?;
+            kv.k_cache.zero_range_on(&self.rt.ctx, slot * sb, sb)?;
+            kv.v_cache.zero_range_on(&self.rt.ctx, slot * sb, sb)?;
         }
         Ok(())
     }
 
     fn reset_all(&mut self) -> Result<()> {
         for kv in &self.rt.kv_states {
-            kv.k_cache.zero_all()?;
-            kv.v_cache.zero_all()?;
+            kv.k_cache.zero_all_on(&self.rt.ctx)?;
+            kv.v_cache.zero_all_on(&self.rt.ctx)?;
         }
         Ok(())
     }

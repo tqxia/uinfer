@@ -341,8 +341,9 @@ impl Qwen35Executor {
                     let conv_slot_bytes = cfg.gdn_qkv_dim() * cfg.conv_kernel_dim * 2;
                     let rec_slot_bytes =
                         cfg.linear_num_v_heads * cfg.linear_head_k_dim * cfg.linear_head_v_dim * 4;
-                    let conv = GpuBuffer::alloc_zeroed(scfg.max_batch * conv_slot_bytes)?;
-                    let recurrent = GpuBuffer::alloc_zeroed(scfg.max_batch * rec_slot_bytes)?;
+                    let conv = GpuBuffer::alloc_zeroed_on(&ctx, scfg.max_batch * conv_slot_bytes)?;
+                    let recurrent =
+                        GpuBuffer::alloc_zeroed_on(&ctx, scfg.max_batch * rec_slot_bytes)?;
                     total_state_bytes += conv.bytes() + recurrent.bytes();
                     states.push(LayerState::Linear {
                         conv,
@@ -353,8 +354,8 @@ impl Qwen35Executor {
                 }
                 LayerKind::FullAttention => {
                     let kv_slot_bytes = cfg.num_kv_heads * scfg.max_context * cfg.head_dim * 2;
-                    let k_cache = GpuBuffer::alloc_zeroed(scfg.max_batch * kv_slot_bytes)?;
-                    let v_cache = GpuBuffer::alloc_zeroed(scfg.max_batch * kv_slot_bytes)?;
+                    let k_cache = GpuBuffer::alloc_zeroed_on(&ctx, scfg.max_batch * kv_slot_bytes)?;
+                    let v_cache = GpuBuffer::alloc_zeroed_on(&ctx, scfg.max_batch * kv_slot_bytes)?;
                     total_state_bytes += k_cache.bytes() + v_cache.bytes();
                     states.push(LayerState::FullAttn {
                         k_cache,
@@ -420,16 +421,16 @@ impl ModelExecutor for Qwen35Executor {
                     conv_slot_bytes,
                     rec_slot_bytes,
                 } => {
-                    conv.zero_range(slot * conv_slot_bytes, *conv_slot_bytes)?;
-                    recurrent.zero_range(slot * rec_slot_bytes, *rec_slot_bytes)?;
+                    conv.zero_range_on(&self.rt.ctx, slot * conv_slot_bytes, *conv_slot_bytes)?;
+                    recurrent.zero_range_on(&self.rt.ctx, slot * rec_slot_bytes, *rec_slot_bytes)?;
                 }
                 LayerState::FullAttn {
                     k_cache,
                     v_cache,
                     kv_slot_bytes,
                 } => {
-                    k_cache.zero_range(slot * kv_slot_bytes, *kv_slot_bytes)?;
-                    v_cache.zero_range(slot * kv_slot_bytes, *kv_slot_bytes)?;
+                    k_cache.zero_range_on(&self.rt.ctx, slot * kv_slot_bytes, *kv_slot_bytes)?;
+                    v_cache.zero_range_on(&self.rt.ctx, slot * kv_slot_bytes, *kv_slot_bytes)?;
                 }
             }
         }
@@ -442,14 +443,14 @@ impl ModelExecutor for Qwen35Executor {
                 LayerState::Linear {
                     conv, recurrent, ..
                 } => {
-                    conv.zero_all()?;
-                    recurrent.zero_all()?;
+                    conv.zero_all_on(&self.rt.ctx)?;
+                    recurrent.zero_all_on(&self.rt.ctx)?;
                 }
                 LayerState::FullAttn {
                     k_cache, v_cache, ..
                 } => {
-                    k_cache.zero_all()?;
-                    v_cache.zero_all()?;
+                    k_cache.zero_all_on(&self.rt.ctx)?;
+                    v_cache.zero_all_on(&self.rt.ctx)?;
                 }
             }
         }
