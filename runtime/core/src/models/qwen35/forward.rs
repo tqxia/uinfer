@@ -457,7 +457,7 @@ impl ModelExecutor for Qwen35Executor {
         Ok(())
     }
 
-    fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView> {
+    fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView<'_>> {
         self.rt.ctx.stage_step(
             step.batch,
             step.tokens,
@@ -485,10 +485,11 @@ impl ModelExecutor for Qwen35Executor {
                 .launch_layers(step.batch, step.tokens, has_short, has_long, use_chunked)?;
         }
 
-        Ok(LogitsView {
-            ptr: self.rt.logits.ptr(),
-            batch: step.batch,
-            vocab_size: self.rt.cfg.vocab_size,
-        })
+        LogitsView::from_bf16(
+            &self.rt.ctx,
+            &mut self.rt.logits,
+            step.batch,
+            self.rt.cfg.vocab_size,
+        )
     }
 }

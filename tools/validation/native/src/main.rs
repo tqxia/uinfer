@@ -149,15 +149,15 @@ fn main() {
                     top_k: 0,
                     uniform: 0.0,
                 };
-                logits.batch
+                logits.batch()
             ];
-            let active = vec![true; logits.batch];
-            let top1_tokens = session
-                .sample_batch(&logits, &greedy_params, &active)
+            let active = vec![true; logits.batch()];
+            let top1_tokens = logits
+                .sample_batch(&greedy_params, &active)
                 .expect("sample_batch");
 
             let logits_file = if st.save_logits {
-                let f32s = session.read_logits_f32(&logits).expect("read_logits_f32");
+                let f32s = logits.read_f32().expect("read logits");
                 let fname = format!("{}_step{:03}.f32", tc.name, si);
                 write_f32_le(&out_dir.join(&fname), &f32s).expect("write logits");
                 Some(fname)
@@ -166,8 +166,8 @@ fn main() {
             };
             steps_out.push(StepOutput {
                 step_idx: si,
-                batch: logits.batch,
-                vocab_size: logits.vocab_size,
+                batch: logits.batch(),
+                vocab_size: logits.vocab_size(),
                 top1_tokens,
                 logits_file,
             });

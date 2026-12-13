@@ -1,10 +1,9 @@
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::cuda::{ops, set_device, CudaCtx};
 pub use crate::cuda::SampleRow;
-use crate::error::{require_kind, ErrorKind, Result};
+use crate::cuda::{ops, set_device, CudaCtx, GpuBuffer};
+use crate::error::{require_kind, Error, ErrorKind, Result};
 use crate::models;
 
 /// Model-independent metadata exposed to runtime/engine, runtime/server, and tools/.
@@ -39,12 +38,128 @@ impl Default for SessionConfig {
     }
 }
 
-/// Non-owning view into the executor's device BF16 logits `[batch, vocab_size]`.
-#[derive(Debug, Clone, Copy)]
-pub struct LogitsView {
-    pub ptr: *const c_void,
-    pub batch: usize,
-    pub vocab_size: usize,
+/// Borrows a step's BF16 logits on the GPU, shaped `[batch, vocab_size]`.
+///
+/// The session reuses its output buffer. Sample or read this view before the
+/// next step. Use [`Self::read_f32`] to keep an owned snapshot across steps.
+///
+/// ```no_run
+/// # use uinfer_core::{Result, SampleRow, Session};
+/// # fn example(session: &mut Session, row: SampleRow) -> Result<()> {
+/// let logits = session.step_slot(0, &[1, 2])?;
+/// let token = logits.sample_batch(&[row], &[true])?[0];
+/// let snapshot = logits.read_f32()?;
+/// let next = session.step_decode_slots(&[0], &[token])?;
+/// assert_eq!(snapshot.len(), next.vocab_size());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A later step would overwrite the first view, even on a different slot.
+///
+/// ```compile_fail,E0499
+/// # use uinfer_core::{Result, Session};
+/// # fn stale(session: &mut Session) -> Result<()> {
+/// let first = session.step_slot(0, &[1])?;
+/// session.step_slot(1, &[2])?;
+/// first.read_f32()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Resetting a slot also requires exclusive access to the session.
+///
+/// ```compile_fail,E0499
+/// # use uinfer_core::{Result, Session};
+/// # fn reset(session: &mut Session) -> Result<()> {
+/// let logits = session.step_slot(0, &[1])?;
+/// session.reset_slot(0)?;
+/// logits.read_f32()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The view cannot outlive its session.
+///
+/// ```compile_fail,E0515
+/// # use uinfer_core::{LogitsView, Result, Session};
+/// fn dangling(mut session: Session) -> Result<LogitsView<'static>> {
+///     session.step_slot(0, &[1])
+/// }
+/// ```
+pub struct LogitsView<'a> {
+    buffer: &'a GpuBuffer,
+    ctx: &'a CudaCtx,
+    batch: usize,
+    vocab_size: usize,
+}
+
+impl std::fmt::Debug for LogitsView<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogitsView")
+            .field("batch", &self.batch)
+            .field("vocab_size", &self.vocab_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> LogitsView<'a> {
+    /// Wrap contiguous BF16 rows produced on `ctx`'s stream. Checks the shape
+    /// against the context's batch limit and the allocation's capacity.
+    /// The exclusive borrow reserves the output buffer until the view's last use.
+    pub fn from_bf16(
+        ctx: &'a CudaCtx,
+        buffer: &'a mut GpuBuffer,
+        batch: usize,
+        vocab_size: usize,
+    ) -> Result<Self> {
+        require_kind(
+            (1..=ctx.max_batch()).contains(&batch)
+                && batch <= i32::MAX as usize
+                && (1..=i32::MAX as usize).contains(&vocab_size)
+                && batch
+                    .checked_mul(vocab_size)
+                    .is_some_and(|n| n <= buffer.bytes() / std::mem::size_of::<u16>()),
+            ErrorKind::InvalidInput,
+            "Invalid BF16 logits dimensions or insufficient buffer capacity",
+        )?;
+        Ok(Self {
+            buffer,
+            ctx,
+            batch,
+            vocab_size,
+        })
+    }
+
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Sample one token per active row. Inactive rows return zero.
+    pub fn sample_batch(&self, params: &[SampleRow], active: &[bool]) -> Result<Vec<i64>> {
+        require_kind(
+            params.len() == self.batch && active.len() == self.batch,
+            ErrorKind::InvalidInput,
+            "sample_batch length mismatch",
+        )?;
+        ops::sample_batch_bf16(
+            self.ctx,
+            self.buffer,
+            self.batch,
+            self.vocab_size,
+            params,
+            active,
+        )
+    }
+
+    /// Copy all rows to an owned, row-major FP32 host buffer.
+    pub fn read_f32(&self) -> Result<Vec<f32>> {
+        ops::copy_logits_bf16_to_f32(self.ctx, self.buffer, self.batch, self.vocab_size)
+    }
 }
 
 /// Validated, packed step arguments passed from generic `Session` into a model's `ModelExecutor`.
@@ -75,7 +190,8 @@ pub trait ModelExecutor {
     fn state_bytes(&self) -> usize;
     fn reset_slot(&mut self, slot: usize) -> Result<()>;
     fn reset_all(&mut self) -> Result<()>;
-    fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView>;
+    /// The output borrows the executor, independently of the temporary step inputs.
+    fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView<'_>>;
 }
 
 /// Loaded model handle (dispatched automatically by `config.json` `model_type`).
@@ -193,7 +309,7 @@ impl Session {
         Ok(())
     }
 
-    pub fn step_explicit(&mut self, slots: &[usize], rows: &[&[i64]]) -> Result<LogitsView> {
+    pub fn step_explicit(&mut self, slots: &[usize], rows: &[&[i64]]) -> Result<LogitsView<'_>> {
         let batch = slots.len();
         require_kind(
             batch >= 1 && batch <= self.scfg.max_batch && rows.len() == batch,
@@ -267,21 +383,22 @@ impl Session {
         Ok(logits)
     }
 
-    pub fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<LogitsView> {
-        require_kind(
-            !tokens.is_empty(),
-            ErrorKind::InvalidInput,
-            "step_slot requires at least 1 token",
-        )?;
-        let chunk_sz = self.scfg.max_prefill_chunk;
-        let mut last = None;
-        for chunk in tokens.chunks(chunk_sz) {
-            last = Some(self.step_explicit(&[slot], &[chunk])?);
+    pub fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<LogitsView<'_>> {
+        // Only the last chunk's view may keep the session borrowed on return.
+        let mut chunks = tokens.chunks(self.scfg.max_prefill_chunk);
+        let last = chunks.next_back().ok_or_else(|| {
+            Error::with_kind(
+                ErrorKind::InvalidInput,
+                "step_slot requires at least 1 token",
+            )
+        })?;
+        for chunk in chunks {
+            self.step_explicit(&[slot], &[chunk])?;
         }
-        Ok(last.unwrap())
+        self.step_explicit(&[slot], &[last])
     }
 
-    pub fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<LogitsView> {
+    pub fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<LogitsView<'_>> {
         require_kind(
             slots.len() == tokens.len() && !slots.is_empty(),
             ErrorKind::InvalidInput,
@@ -289,36 +406,6 @@ impl Session {
         )?;
         let slices: Vec<&[i64]> = tokens.iter().map(std::slice::from_ref).collect();
         self.step_explicit(slots, &slices)
-    }
-
-    pub fn sample_batch(
-        &mut self,
-        logits: &LogitsView,
-        params: &[SampleRow],
-        active: &[bool],
-    ) -> Result<Vec<i64>> {
-        require_kind(
-            params.len() == logits.batch && active.len() == logits.batch,
-            ErrorKind::InvalidInput,
-            "sample_batch length mismatch",
-        )?;
-        ops::sample_batch_bf16(
-            self.executor.cuda_ctx(),
-            logits.ptr,
-            logits.batch,
-            logits.vocab_size,
-            params,
-            active,
-        )
-    }
-
-    pub fn read_logits_f32(&mut self, logits: &LogitsView) -> Result<Vec<f32>> {
-        ops::copy_logits_bf16_to_f32(
-            self.executor.cuda_ctx(),
-            logits.ptr,
-            logits.batch,
-            logits.vocab_size,
-        )
     }
 
     pub fn generate_greedy(
@@ -339,7 +426,7 @@ impl Session {
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut logits = self.step_slot(slot, prompt)?;
         for _ in 0..max_new_tokens {
-            let next = self.sample_batch(&logits, &greedy, &active)?[0];
+            let next = logits.sample_batch(&greedy, &active)?[0];
             generated.push(next);
             if eos_ids.contains(&next) || generated.len() >= max_new_tokens {
                 break;

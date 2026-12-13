@@ -483,9 +483,9 @@ fn sample_row_host(bf16_row: &[u16], p: &SampleRow) -> i64 {
     }
 }
 
-pub fn sample_batch_bf16(
+pub(crate) fn sample_batch_bf16(
     ctx: &CudaCtx,
-    logits_dev: *const c_void,
+    logits: &GpuBuffer,
     batch: usize,
     vocab_size: usize,
     params: &[SampleRow],
@@ -506,7 +506,7 @@ pub fn sample_batch_bf16(
         check_cudart(
             unsafe {
                 ffi::uinfer_op_argmax_bf16(
-                    logits_dev,
+                    logits.ptr(),
                     ctx.d_argmax_out(),
                     batch as i32,
                     vocab_size as i32,
@@ -543,7 +543,7 @@ pub fn sample_batch_bf16(
             if !active[b] || params[b].temperature <= 0.0 {
                 continue;
             }
-            let row_ptr = unsafe { logits_dev.cast::<u16>().add(b * vocab_size).cast::<c_void>() };
+            let row_ptr = logits.offset_ptr(b * row_bytes);
             check_cudart(
                 unsafe {
                     ffi::cudaMemcpyAsync(
@@ -564,9 +564,9 @@ pub fn sample_batch_bf16(
     Ok(out)
 }
 
-pub fn copy_logits_bf16_to_f32(
+pub(crate) fn copy_logits_bf16_to_f32(
     ctx: &CudaCtx,
-    logits_dev: *const c_void,
+    logits: &GpuBuffer,
     batch: usize,
     vocab_size: usize,
 ) -> Result<Vec<f32>> {
@@ -576,7 +576,7 @@ pub fn copy_logits_bf16_to_f32(
         unsafe {
             ffi::cudaMemcpyAsync(
                 tmp.as_mut_ptr().cast(),
-                logits_dev,
+                logits.ptr(),
                 n * std::mem::size_of::<u16>(),
                 CudaMemcpyKind::DeviceToHost,
                 ctx.stream(),

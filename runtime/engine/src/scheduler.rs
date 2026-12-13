@@ -31,18 +31,21 @@ impl Default for SchedulerConfig {
 
 /// Abstract GPU execution backend so scheduler logic is exhaustively CPU-testable.
 pub trait BatchBackend {
-    type Logits;
+    /// A step may borrow the backend's reusable output buffer.
+    type Logits<'a>
+    where
+        Self: 'a;
 
     fn max_context(&self) -> usize;
     fn max_prefill(&self) -> usize;
     fn max_batch(&self) -> usize;
     fn vocab_size(&self) -> usize;
     fn reset_slot(&mut self, slot: usize) -> Result<()>;
-    fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<Self::Logits>;
-    fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<Self::Logits>;
+    fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<Self::Logits<'_>>;
+    fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<Self::Logits<'_>>;
+    /// Consume the output without borrowing the backend a second time.
     fn sample_batch(
-        &mut self,
-        logits: &Self::Logits,
+        logits: Self::Logits<'_>,
         params: &[SampleRow],
         active: &[bool],
     ) -> Result<Vec<i64>>;
@@ -59,7 +62,7 @@ impl SessionBackend {
 }
 
 impl BatchBackend for SessionBackend {
-    type Logits = LogitsView;
+    type Logits<'a> = LogitsView<'a>;
 
     fn max_context(&self) -> usize {
         self.session.session_config().max_context
@@ -81,21 +84,20 @@ impl BatchBackend for SessionBackend {
         self.session.reset_slot(slot)
     }
 
-    fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<LogitsView> {
+    fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<LogitsView<'_>> {
         self.session.step_slot(slot, tokens)
     }
 
-    fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<LogitsView> {
+    fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<LogitsView<'_>> {
         self.session.step_decode_slots(slots, tokens)
     }
 
     fn sample_batch(
-        &mut self,
-        logits: &LogitsView,
+        logits: Self::Logits<'_>,
         params: &[SampleRow],
         active: &[bool],
     ) -> Result<Vec<i64>> {
-        self.session.sample_batch(logits, params, active)
+        logits.sample_batch(params, active)
     }
 }
 
@@ -368,7 +370,7 @@ impl<B: BatchBackend> Scheduler<B> {
             let entry = self.slots[slot].as_mut().unwrap();
             entry.rng.make_row(entry.request.sampling)
         };
-        let token = self.backend.sample_batch(&logits, &[sample_row], &[true])?[0];
+        let token = B::sample_batch(logits, &[sample_row], &[true])?[0];
         self.consume_sampled_token(slot, token)?;
         Ok(())
     }
@@ -394,7 +396,7 @@ impl<B: BatchBackend> Scheduler<B> {
 
         let logits = self.backend.step_decode_slots(&active_slots, &tokens)?;
         let active_mask = vec![true; active_slots.len()];
-        let sampled = self.backend.sample_batch(&logits, &params, &active_mask)?;
+        let sampled = B::sample_batch(logits, &params, &active_mask)?;
         self.metrics
             .record_decode(active_slots.len() as u64, t0.elapsed().as_nanos() as u64);
 
@@ -479,7 +481,7 @@ mod tests {
     }
 
     impl BatchBackend for MockBackend {
-        type Logits = usize;
+        type Logits<'a> = usize;
 
         fn max_context(&self) -> usize {
             self.max_context
@@ -506,12 +508,11 @@ mod tests {
             Ok(slots.len())
         }
         fn sample_batch(
-            &mut self,
-            logits: &usize,
+            logits: Self::Logits<'_>,
             _params: &[SampleRow],
             _active: &[bool],
         ) -> Result<Vec<i64>> {
-            Ok(vec![42; *logits])
+            Ok(vec![42; logits])
         }
     }
 

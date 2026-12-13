@@ -46,6 +46,27 @@ Override target GPU architecture with `UINFER_CUDA_ARCH=sm_121` (auto-detected v
 
 ## Usage
 
+### Borrowed logits in Rust
+
+Each session step returns a `LogitsView<'_>` that borrows the executor's output buffer.
+Sample or read it before advancing or resetting the session, even when switching slots.
+An owned FP32 snapshot stays valid across steps.
+
+```rust
+let logits = session.step_slot(0, &prompt)?;
+let token = logits.sample_batch(&[row], &[true])?[0];
+let snapshot = logits.read_f32()?; // Optional GPU-to-host copy
+let next = session.step_decode_slots(&[0], &[token])?;
+```
+
+Use `logits.batch()` and `logits.vocab_size()` to get the dimensions of the view.
+
+Custom `BatchBackend` implementations define `Logits<'a>` and consume the output in
+the associated `sample_batch` function. Model executors can wrap a BF16 buffer with
+`LogitsView::from_bf16`.
+
+### Command-line tools
+
 **Standalone CLI (auto-detects model family from `config.json`):**
 ```bash
 target/release/uinfer /path/to/model \

@@ -126,9 +126,7 @@ fn run_point(
         for chunk in prompt.chunks(prefill_chunk) {
             let rows: Vec<&[i64]> = vec![chunk; batch_size];
             let logits = session.step_explicit(&slots, &rows).expect("prefill");
-            next_tokens = session
-                .sample_batch(&logits, &greedy, &active)
-                .expect("sample");
+            next_tokens = logits.sample_batch(&greedy, &active).expect("sample");
         }
         session.sync().expect("sync prefill");
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1e3;
@@ -138,9 +136,7 @@ fn run_point(
             let logits = session
                 .step_decode_slots(&slots, &next_tokens)
                 .expect("decode");
-            next_tokens = session
-                .sample_batch(&logits, &greedy, &active)
-                .expect("sample");
+            next_tokens = logits.sample_batch(&greedy, &active).expect("sample");
         }
         session.sync().expect("sync decode");
         let decode_ms = td0.elapsed().as_secs_f64() * 1e3;

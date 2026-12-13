@@ -135,9 +135,9 @@ fn main() -> ExitCode {
     let mut decoder = StreamDecoder::new(Some(tok.clone()), vec![]);
 
     let t_prefill = Instant::now();
-    let mut logits = session.step_slot(0, &prompt_ids).expect("prefill");
-    let mut next_id = session
-        .sample_batch(&logits, &[rng.make_row(sampling)], &[true])
+    let logits = session.step_slot(0, &prompt_ids).expect("prefill");
+    let mut next_id = logits
+        .sample_batch(&[rng.make_row(sampling)], &[true])
         .expect("sample")[0];
     session.sync().expect("sync");
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
@@ -161,9 +161,9 @@ fn main() -> ExitCode {
         if generated >= max_tokens || session.slot_position(0) >= max_context {
             break;
         }
-        logits = session.step_decode_slots(&[0], &[next_id]).expect("decode");
+        let logits = session.step_decode_slots(&[0], &[next_id]).expect("decode");
         let row: SampleRow = rng.make_row(sampling);
-        next_id = session.sample_batch(&logits, &[row], &[true]).expect("sample")[0];
+        next_id = logits.sample_batch(&[row], &[true]).expect("sample")[0];
     }
     let tail = decoder.finish().expect("finish");
     let _ = writeln!(stdout, "{tail}");
