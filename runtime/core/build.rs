@@ -65,6 +65,7 @@ fn main() {
         "attention",
         "deltanet",
         "sampler",
+        "sampling",
     ];
     for name in sources {
         println!("cargo:rerun-if-changed={}", src_dir.join(format!("{name}.cu")).display());

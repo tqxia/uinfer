@@ -283,6 +283,18 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn uinfer_op_sample_bf16(
+        logits: *const c_void,
+        out_tokens: *mut i64,
+        rows: *const super::ops::SampleRow,
+        active: *const bool,
+        batch: i32,
+        vocab_size: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn uinfer_op_argmax_bf16(
         logits: *const c_void,
         out_tokens: *mut i64,

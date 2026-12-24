@@ -1,6 +1,5 @@
 //! Thin, model-independent Rust wrappers for the stateless GPU kernels in `kernels/`.
 
-use std::cmp::Ordering;
 use std::ffi::c_void;
 
 use crate::cuda::buffer::GpuBuffer;
@@ -10,6 +9,11 @@ use crate::error::{Error, ErrorKind, Result};
 
 pub const ATTN_MAX_SPLITS: usize = 16;
 
+/// One draw from a row of logits. Temperature zero selects the smallest argmax.
+/// Positive temperatures apply top-k (zero disables it), then top-p, using a
+/// request-specific uniform variate in [0, 1). Draws walk scores in descending
+/// order, with lower token IDs first for ties.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SampleRow {
     pub temperature: f32,
@@ -419,70 +423,6 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-fn cmp_logit_desc(a: &(f32, i32), b: &(f32, i32)) -> Ordering {
-    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-}
-
-fn sample_row_host(bf16_row: &[u16], p: &SampleRow) -> i64 {
-    let vocab_size = bf16_row.len();
-    let inv_temp = 1.0f32 / p.temperature;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut items: Vec<(f32, i32)> = Vec::with_capacity(vocab_size);
-    for (i, &bits) in bf16_row.iter().enumerate() {
-        let v = bf16_bits_to_f32(bits) * inv_temp;
-        if v > max_v {
-            max_v = v;
-        }
-        items.push((v, i as i32));
-    }
-
-    if p.top_k > 0 && (p.top_k as usize) < vocab_size {
-        let keep = p.top_k as usize;
-        items.select_nth_unstable_by(keep, cmp_logit_desc);
-        items.truncate(keep);
-    }
-
-    if p.top_p > 0.0 && p.top_p < 1.0 {
-        items.sort_unstable_by(cmp_logit_desc);
-    }
-
-    let mut sum = 0.0f64;
-    let mut probs: Vec<f64> = Vec::with_capacity(items.len());
-    for &(v, _) in &items {
-        let pr = ((v - max_v) as f64).exp();
-        probs.push(pr);
-        sum += pr;
-    }
-
-    let mut active_n = items.len();
-    if p.top_p > 0.0 && p.top_p < 1.0 && sum > 0.0 {
-        let mut cum = 0.0f64;
-        active_n = 0;
-        for (i, &pr) in probs.iter().enumerate() {
-            cum += pr / sum;
-            active_n = i + 1;
-            if cum >= p.top_p as f64 {
-                break;
-            }
-        }
-        sum = probs[..active_n].iter().sum();
-    }
-
-    let target = (p.uniform as f64) * sum;
-    let mut acc = 0.0f64;
-    for i in 0..active_n {
-        acc += probs[i];
-        if acc >= target {
-            return items[i].1 as i64;
-        }
-    }
-    if active_n > 0 {
-        items[active_n - 1].1 as i64
-    } else {
-        0
-    }
-}
-
 pub(crate) fn sample_batch_bf16(
     ctx: &CudaCtx,
     logits: &GpuBuffer,
@@ -491,76 +431,64 @@ pub(crate) fn sample_batch_bf16(
     params: &[SampleRow],
     active: &[bool],
 ) -> Result<Vec<i64>> {
-    if batch == 0 || batch > ctx.max_batch() {
-        return Err(Error::with_kind(
-            ErrorKind::InvalidInput,
-            format!("Invalid batch={batch} for sampling"),
-        ));
-    }
-
     let mut out = vec![0i64; batch];
-    let any_greedy = (0..batch).any(|b| active[b] && params[b].temperature <= 0.0);
-    let any_stochastic = (0..batch).any(|b| active[b] && params[b].temperature > 0.0);
-
-    if any_greedy {
-        check_cudart(
-            unsafe {
-                ffi::uinfer_op_argmax_bf16(
-                    logits.ptr(),
-                    ctx.d_argmax_out(),
-                    batch as i32,
-                    vocab_size as i32,
-                    ctx.stream(),
-                )
-            },
-            "argmax_bf16",
-        )?;
-        let mut greedy = vec![0i64; batch];
-        check_cudart(
-            unsafe {
-                ffi::cudaMemcpyAsync(
-                    greedy.as_mut_ptr().cast(),
-                    ctx.d_argmax_out().cast(),
-                    batch * std::mem::size_of::<i64>(),
-                    CudaMemcpyKind::DeviceToHost,
-                    ctx.stream(),
-                )
-            },
-            "cudaMemcpyAsync(argmax)",
-        )?;
-        ctx.sync()?;
-        for b in 0..batch {
-            if active[b] && params[b].temperature <= 0.0 {
-                out[b] = greedy[b];
-            }
+    if !active.iter().any(|&on| on) {
+        return Ok(out);
+    }
+    for (p, &on) in params.iter().zip(active) {
+        if !on || p.temperature == 0.0 {
+            continue;
+        }
+        if !p.temperature.is_finite()
+            || p.temperature < 0.0
+            || !(p.top_p > 0.0 && p.top_p <= 1.0)
+            || p.top_k < 0
+            || !(0.0..1.0).contains(&p.uniform)
+        {
+            return Err(Error::with_kind(
+                ErrorKind::InvalidInput,
+                "Invalid sampling temperature, top_p, top_k, or uniform draw",
+            ));
         }
     }
 
-    if any_stochastic {
-        let mut host_row = vec![0u16; vocab_size];
-        let row_bytes = vocab_size * std::mem::size_of::<u16>();
-        for b in 0..batch {
-            if !active[b] || params[b].temperature <= 0.0 {
-                continue;
-            }
-            let row_ptr = logits.offset_ptr(b * row_bytes);
-            check_cudart(
-                unsafe {
-                    ffi::cudaMemcpyAsync(
-                        host_row.as_mut_ptr().cast(),
-                        row_ptr,
-                        row_bytes,
-                        CudaMemcpyKind::DeviceToHost,
-                        ctx.stream(),
-                    )
-                },
-                "cudaMemcpyAsync(sample_row)",
-            )?;
-            ctx.sync()?;
-            out[b] = sample_row_host(&host_row, &params[b]);
+    // Forward and sampling run on the same stream, so the cuBLAS workspace
+    // is free for the sampler until the next projection.
+    let ws = ctx.cublas_workspace();
+    check_cudart(
+        unsafe {
+            ffi::uinfer_op_sample_bf16(
+                logits.ptr(),
+                ctx.d_sample_out(),
+                params.as_ptr(),
+                active.as_ptr(),
+                batch as i32,
+                vocab_size as i32,
+                ws.mut_ptr(),
+                ws.bytes(),
+                ctx.stream(),
+            )
+        },
+        "sample_bf16",
+    )?;
+    check_cudart(
+        unsafe {
+            ffi::cudaMemcpyAsync(
+                out.as_mut_ptr().cast(),
+                ctx.d_sample_out().cast(),
+                std::mem::size_of_val(out.as_slice()),
+                CudaMemcpyKind::DeviceToHost,
+                ctx.stream(),
+            )
+        },
+        "cudaMemcpyAsync(sampled tokens)",
+    )?;
+    ctx.sync()?;
+    for (token, &on) in out.iter_mut().zip(active) {
+        if !on {
+            *token = 0;
         }
     }
-
     Ok(out)
 }
 

@@ -15,7 +15,8 @@ Every layer outside `runtime/core/src/models/<family>/` is 100% model-independen
   - `src/rope_kv.cu` — Fused QKV split + optional Q/K RMSNorm + full/partial RoPE (`head_dim ∈ {128, 256}`, optional interleaved `[q, gate]`) + in-place KV cache write.
   - `src/attention.cu` — Templated Split-KV FlashDecoding (`head_dim ∈ {128, 256}`, optional fused `* sigmoid(gate)`, CUDA-Graph capturable) and causal online-softmax prefill attention.
   - `src/deltanet.cu` — PyTorch-free fused decode/short-seq (`< 16`) + `BF16x3` Tensor Core chunked prefill (`>= 16`) GatedDeltaNet kernels with strided packed input and `slot_ids`.
-  - `src/sampler.cu` — Pure-CUDA batched BF16 greedy argmax kernel (D2H transfer and top-k/top-p sampling live in `runtime/core/`).
+  - `src/sampler.cu` — Batched BF16 greedy argmax with deterministic tie breaking.
+  - `src/sampling.cu` — Batched temperature, top-k and top-p sampling. A histogram over BF16 scores and two levels of prefix sums find the cutoffs and the sampled token. The sampler reuses the cuBLASLt workspace on the session stream.
 - **`runtime/`** — Production Rust runtime (zero tooling dependencies):
   - `runtime/core/` (`uinfer-core`, pure library crate):
     - **Model-independent infrastructure**: `src/cuda/` (RAII `GpuBuffer`, `CudaCtx`, `CudaGraph`, generic `DecodeGraphCache`, typed `ops::*` wrappers), `src/loader/` (`mmap` `ShardSet`, shape/dtype validation, packed BF16 upload, `collect_eos_ids`), and `src/model.rs` (`ModelMeta`, `ModelBackend` & `ModelExecutor` traits, `Model::load` auto-dispatch, generic `Session`).
@@ -23,7 +24,7 @@ Every layer outside `runtime/core/src/models/<family>/` is 100% model-independen
   - `runtime/engine/` (`uinfer-engine` + `uinfer` CLI): 100% model-independent continuous-batching `Scheduler<B: BatchBackend>`, `tokenizers` + `minijinja` chat templates, and Prometheus metrics.
   - `runtime/server/` (`uinfer-server` + `uinfer_serve`): 100% model-independent Axum OpenAI-compatible HTTP/SSE server (`/health`, `/ready`, `/metrics`, `/v1/models`, `/v1/completions`, `/v1/chat/completions` with `stream_options.include_usage`).
 - **`tools/`** — Separate tooling crates and dev-only validation oracle:
-  - `tools/benchmark/` (`uinfer_bench`): Pure-Rust, single-load prefill/decode benchmark (effective weight bandwidth, CUDA Graph comparison, batch scaling, JSON export, profiler-ready under `nsys`/`ncu`).
+  - `tools/benchmark/` (`uinfer_bench`): Pure-Rust, single-load benchmark for prefill, decode and isolated sampling. Supports batch scaling, CUDA Graph comparisons, JSON export and profiling with `nsys` or `ncu`.
   - `tools/validation/native/` (`uinfer_validate`): Native trace driver for teacher-forced validation.
   - `tools/validation/validate.py`: Unified dev-only PyTorch/HF numerical oracle (`<= 5%` rel-L2 & peak-rel policy + CUDA Graph bitwise parity).
 
@@ -61,6 +62,13 @@ let next = session.step_decode_slots(&[0], &[token])?;
 
 Use `logits.batch()` and `logits.vocab_size()` to get the dimensions of the view.
 
+A batch can mix greedy and stochastic rows. Temperature zero selects the lowest
+token ID with the maximum score. For positive temperatures, the GPU applies
+top-k first (zero keeps all tokens), then top-p (one keeps the full remaining
+distribution). It draws in descending score order, breaking ties by token ID.
+Each request supplies its own uniform draw in `[0, 1)` from Rust. Only the
+batch of token IDs is copied back. Inactive rows return zero.
+
 Custom `BatchBackend` implementations define `Logits<'a>` and consume the output in
 the associated `sample_batch` function. Model executors can wrap a BF16 buffer with
 `LogitsView::from_bf16`.
@@ -81,9 +89,38 @@ target/release/uinfer_serve /path/to/model \
   --max-batch-size 8 --max-context 4096
 ```
 
-**Pure-Rust Benchmark (zero Python, profiler-ready):**
+### Benchmarking
+
+`uinfer_bench` defaults to greedy decoding. Use `--compare-sampling` to run
+greedy, temperature only, top-k, top-p, and top-k with top-p in one model load.
+The comparison defaults to temperature 0.7, K = 40 and P = 0.9.
+
 ```bash
 target/release/uinfer_bench /path/to/model --compare-graph
+target/release/uinfer_bench /path/to/model --compare-sampling \
+  --prompts 128 --batches 1,8 --seed 42 --json sampling.json
+target/release/uinfer_bench /path/to/model --temperature 0.8 --top-p 0.95 \
+  --top-k 20 --seed 42 --batches 4 --sample-steps 32
+```
+
+- **Prefill** includes the first sampled token after the final prompt chunk.
+- **Decode** includes the model step, a fresh draw per stochastic request and the return of token IDs.
+- **Sample** measures one batch in isolation on fixed prefill logits and fixed draws, including token readback. Each run averages `--sample-steps` calls (default 16). This timing is separate from prefill and decode.
+
+Each run restarts row `i` with seed `seed + i`. JSON includes per-run samples
+and medians, with sampling in microseconds per batch and decode in milliseconds
+per step. Combine `--compare-graph` with `--compare-sampling` to compare graph
+settings for every mode at the first prompt length and batch size.
+
+### Validation
+
+The sampler tests compare against a sorted CPU reference and require only a CUDA device.
+The ordering tests also exercise sampling between graph replays on a loaded model.
+
+```bash
+cargo test --release -p uinfer-core --test sampling -- --ignored --test-threads=1
+UINFER_TEST_MODEL=/path/to/model cargo test --release -p uinfer-core \
+  --test cuda_ordering -- --ignored --test-threads=1
 ```
 
 **Validation against unmodified HF PyTorch (dev-only):**
@@ -93,11 +130,11 @@ python3 tools/validation/validate.py --model-dir /path/to/model
 
 ## Measured Results (NVIDIA GB10, `sm_121`, CUDA 13.0)
 
-- **Binaries:** `uinfer` (8.8 MB), `uinfer_serve` (11 MB), `uinfer_bench` (1.7 MB), `uinfer_validate` (1.8 MB) — linking only `libcudart.so.13` and `libcublasLt.so.13` (zero `libtorch`, `libc10`, `libpython`).
+- **Release binaries** include `uinfer` (8.8 MiB), `uinfer_serve` (10.6 MiB), `uinfer_bench` (1.9 MiB) and `uinfer_validate` (1.9 MiB). The GPU dependencies are `libcudart.so.13` and `libcublasLt.so.13`.
 - **Validation vs. unmodified HF PyTorch (`<= 5%` rel-L2 & peak-rel policy across short prefill, >600-token chunked prefill, ragged non-contiguous batching `slots=[0, 3, 6]`, and CUDA Graph parity):**
   - **Qwen3-0.6B (`qwen3`):** `0 / 40` failures | worst `rel_l2 = 4.48%` | worst `peak_rel = 2.31%` | `40 / 40` top-1 | CUDA Graph bitwise exact | both greedy continuations 100% exact.
   - **Qwen3.5-0.8B (`qwen3_5`):** `0 / 40` failures | worst `rel_l2 = 2.51%` | worst `peak_rel = 2.32%` | `40 / 40` top-1 | CUDA Graph bitwise exact.
-- **Native GB10 Benchmarks (`uinfer_bench`, 64 decode steps, median of 5 runs):**
+- **Greedy decoding** uses `uinfer_bench` with 64 decode steps. The table shows the median of five runs.
 
 | Model | Batch | Prompt | CUDA Graph | Prefill | Decode | Effective Weight BW |
 |---|---:|---:|---:|---:|---:|---:|
@@ -109,3 +146,17 @@ python3 tools/validation/validate.py --model-dir /path/to/model
 | **Qwen3.5-0.8B** (1.50 GB) | 1 | 128 | ON | 11.67 ms (11.0k tok/s) | **6.92 ms/step (144.4 tok/s)** | **217.3 GB/s** |
 | **Qwen3.5-0.8B** (1.50 GB) | 8 | 128 | ON | 27.17 ms (37.7k tok/s) | **8.44 ms/step (948 tok/s agg)** | 178.4 GB/s |
 | **Qwen3.5-0.8B** (1.50 GB) | 1 | 512 | ON | 20.99 ms (24.4k tok/s) | 6.90 ms/step (144.9 tok/s) | 218.1 GB/s |
+
+### Batched sampling on Qwen3.5-0.8B
+
+The following medians cover two sets of five runs with a 128-token prompt,
+64 decode steps, CUDA Graphs enabled, seed 42 and the default
+`--compare-sampling` settings. Each isolated measurement averages 16 draws.
+
+| Sampling mode | Batch 1 decode (ms/step) | Batch 8 decode (ms/step) | Batch 8 sampling (µs/batch) | Batch 8 throughput (tokens/s) |
+|---|---:|---:|---:|---:|
+| Greedy | 7.05 | 8.67 | 58.6 | 922.9 |
+| Temperature only | 7.09 | 8.89 | 527.5 | 899.7 |
+| Top-k | 7.10 | 8.87 | 499.7 | 901.5 |
+| Top-p | 7.17 | 8.87 | 501.0 | 901.7 |
+| Top-k then top-p | 7.11 | 8.99 | 518.4 | 889.5 |

@@ -140,3 +140,41 @@ fn reused_slot_matches_fresh_slot_with_default_stream_busy() -> Result<()> {
     assert_same_logits(&expected, &actual);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a CUDA device and Qwen3.5-0.8B weights"]
+fn sampling_between_graph_replays_preserves_logits() -> Result<()> {
+    // Batch 16 routes linear projections through cuBLASLt, whose scratch
+    // allocation is reused by the sampler between replays.
+    let dir = std::env::var("UINFER_TEST_MODEL").expect("set UINFER_TEST_MODEL");
+    let mut s = Model::load(dir, 0)?.open_session(SessionConfig {
+        max_batch: 16,
+        max_context: 64,
+        max_prefill_chunk: 32,
+        enable_cuda_graph: true,
+    })?;
+    let slots: Vec<_> = (0..16).collect();
+    let rows: Vec<_> = (0..16)
+        .map(|i| SampleRow {
+            temperature: 0.7,
+            top_k: if i % 2 == 0 { 0 } else { 40 },
+            top_p: 0.9,
+            uniform: i as f32 / 16.0,
+        })
+        .collect();
+    // Teacher-force identical inputs with and without intervening draws.
+    let mut run = |sample: bool| -> Result<Vec<f32>> {
+        s.reset_all()?;
+        for step in 0..3 {
+            let inputs: Vec<_> = (0..16).map(|i| 100 + step * 16 + i).collect();
+            let logits = s.step_decode_slots(&slots, &inputs)?;
+            if sample {
+                let tokens = logits.sample_batch(&rows, &[true; 16])?;
+                assert_eq!(tokens, logits.sample_batch(&rows, &[true; 16])?);
+            }
+        }
+        s.step_decode_slots(&slots, &[737; 16])?.read_f32()
+    };
+    assert_same_logits(&run(false)?, &run(true)?);
+    Ok(())
+}

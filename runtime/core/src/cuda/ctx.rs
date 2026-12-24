@@ -117,7 +117,7 @@ pub struct CudaCtx {
     d_q_lens: GpuBuffer,
     d_cu_q: GpuBuffer,
     d_slot_ids: GpuBuffer,
-    d_argmax_out: GpuBuffer,
+    d_sample_out: GpuBuffer,
 
     h_input_ids: PinnedBuffer<i64>,
     h_positions: PinnedBuffer<i32>,
@@ -152,7 +152,7 @@ impl CudaCtx {
         let d_q_lens = GpuBuffer::alloc(max_batch * std::mem::size_of::<i32>())?;
         let d_cu_q = GpuBuffer::alloc((max_batch + 1) * std::mem::size_of::<i32>())?;
         let d_slot_ids = GpuBuffer::alloc(max_batch * std::mem::size_of::<i32>())?;
-        let d_argmax_out = GpuBuffer::alloc(max_batch * std::mem::size_of::<i64>())?;
+        let d_sample_out = GpuBuffer::alloc(max_batch * std::mem::size_of::<i64>())?;
 
         let h_input_ids = PinnedBuffer::alloc(max_tokens_per_step)?;
         let h_positions = PinnedBuffer::alloc(max_tokens_per_step)?;
@@ -170,7 +170,7 @@ impl CudaCtx {
             d_q_lens,
             d_cu_q,
             d_slot_ids,
-            d_argmax_out,
+            d_sample_out,
             h_input_ids,
             h_positions,
             h_kv_lens,
@@ -228,8 +228,8 @@ impl CudaCtx {
         self.d_slot_ids.ptr().cast()
     }
 
-    pub fn d_argmax_out(&self) -> *mut i64 {
-        self.d_argmax_out.mut_ptr().cast()
+    pub(crate) fn d_sample_out(&self) -> *mut i64 {
+        self.d_sample_out.mut_ptr().cast()
     }
 
     pub fn sync(&self) -> Result<()> {

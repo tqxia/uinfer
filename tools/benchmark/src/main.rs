@@ -8,7 +8,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Serialize;
-use uinfer_core::{device_info, Model, SampleRow, Session, SessionConfig};
+use uinfer_core::{device_info, Model, Session, SessionConfig};
+use uinfer_engine::{sampler::RequestRng, SamplingParams};
 
 const USAGE: &str = "\
 Usage: uinfer_bench <model_dir> [options]
@@ -17,6 +18,13 @@ Options:
   --prompts LIST        Comma-separated prompt lengths (default: 128,512)
   --batches LIST        Comma-separated batch sizes 1..=16 (default: 1,2,4,8)
   --decode-steps N      Decode steps per run (default: 64)
+  --temperature F       Sampling temperature (default: 0 = greedy)
+  --top-k N             Keep the top K tokens before top-p (default: 0 = all)
+  --top-p F             Nucleus probability (default: 1.0)
+  --seed N              First row's RNG seed (default: 42)
+  --compare-sampling    Compare greedy, temperature, top-k, top-p, and both filters
+                        (defaults: temperature 0.7, K 40, P 0.9)
+  --sample-steps N      Isolated draws per run on fixed prefill logits (default: 16)
   --warmup N            Warmup iterations per point (default: 2)
   --runs N              Measured iterations per point (default: 5)
   --max-context N       KV cache capacity per slot (default: 2048)
@@ -33,6 +41,12 @@ struct BenchPoint {
     prompt_len: usize,
     decode_steps: usize,
     cuda_graph: bool,
+    sampling: &'static str,
+    temperature: f32,
+    top_k: i32,
+    top_p: f32,
+    sample_batch_us_median: f64,
+    sample_batch_us_samples: Vec<f64>,
     prefill_ms_median: f64,
     prefill_tok_per_s: f64,
     decode_step_ms_median: f64,
@@ -53,6 +67,11 @@ struct BenchReport {
     weight_bytes: usize,
     max_batch: usize,
     max_context: usize,
+    seed: u64,
+    warmup: usize,
+    runs: usize,
+    sample_steps: usize,
+    prefill_chunk: usize,
     results: Vec<BenchPoint>,
 }
 
@@ -90,60 +109,136 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
+fn sampling_modes(
+    compare: bool,
+    temperature: Option<f32>,
+    top_k: Option<i32>,
+    top_p: Option<f32>,
+) -> Result<Vec<SamplingParams>, String> {
+    let chosen = SamplingParams {
+        temperature: temperature.unwrap_or(if compare { 0.7 } else { 0.0 }),
+        top_k: top_k.unwrap_or(if compare { 40 } else { 0 }),
+        top_p: top_p.unwrap_or(if compare { 0.9 } else { 1.0 }),
+        seed: None,
+    };
+    chosen.validate().map_err(|e| e.to_string())?;
+    if !compare {
+        return Ok(vec![chosen]);
+    }
+    if chosen.temperature == 0.0 || chosen.top_k == 0 || chosen.top_p == 1.0 {
+        return Err(
+            "--compare-sampling needs positive temperature and top-k, and top-p < 1".into(),
+        );
+    }
+    let temp = SamplingParams {
+        temperature: chosen.temperature,
+        ..Default::default()
+    };
+    Ok(vec![
+        SamplingParams::default(),
+        temp,
+        SamplingParams {
+            top_k: chosen.top_k,
+            ..temp
+        },
+        SamplingParams {
+            top_p: chosen.top_p,
+            ..temp
+        },
+        chosen,
+    ])
+}
+
+fn mode_name(p: SamplingParams) -> &'static str {
+    if p.temperature == 0.0 {
+        return "greedy";
+    }
+    match (p.top_k > 0, p.top_p < 1.0) {
+        (false, false) => "temperature",
+        (true, false) => "top-k",
+        (false, true) => "top-p",
+        (true, true) => "top-k+p",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RunConfig {
+    decode_steps: usize,
+    sample_steps: usize,
+    warmup: usize,
+    runs: usize,
+    seed: u64,
+}
+
 fn run_point(
     session: &mut Session,
     batch_size: usize,
     prompt_len: usize,
-    decode_steps: usize,
-    warmup: usize,
-    runs: usize,
-    prefill_chunk: usize,
-    weight_bytes: usize,
-    cuda_graph: bool,
+    sampling: SamplingParams,
+    config: RunConfig,
 ) -> BenchPoint {
+    let RunConfig {
+        decode_steps,
+        sample_steps,
+        warmup,
+        runs,
+        seed,
+    } = config;
+    let prefill_chunk = session.session_config().max_prefill_chunk;
+    let cuda_graph = session.session_config().enable_cuda_graph;
+    let weight_bytes = session.meta().total_weight_bytes;
     let prompt: Vec<i64> = (0..prompt_len).map(|i| 100 + (i % 500) as i64).collect();
+    let (prefix, last) = prompt.split_at((prompt_len - 1) / prefill_chunk * prefill_chunk);
     let slots: Vec<usize> = (0..batch_size).collect();
-    let greedy = vec![
-        SampleRow {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            uniform: 0.0,
-        };
-        batch_size
-    ];
     let active = vec![true; batch_size];
-
     let mut prefill_ms_samples = Vec::with_capacity(runs);
     let mut decode_step_ms_samples = Vec::with_capacity(runs);
+    let mut sample_batch_us_samples = Vec::with_capacity(runs);
 
     for iter in 0..(warmup + runs) {
         session.reset_all().expect("reset_all");
         session.sync().expect("sync");
+        // Restart each request's RNG so repeated runs and graph comparisons
+        // consume the same draws. The isolated measurement reuses the first draw.
+        let mut rngs: Vec<_> = (0..batch_size)
+            .map(|i| RequestRng::from_seed(Some(seed.wrapping_add(i as u64))))
+            .collect();
+        let mut params: Vec<_> = rngs.iter_mut().map(|rng| rng.make_row(sampling)).collect();
 
         let tp0 = Instant::now();
-        let mut next_tokens = vec![0i64; batch_size];
-        for chunk in prompt.chunks(prefill_chunk) {
-            let rows: Vec<&[i64]> = vec![chunk; batch_size];
-            let logits = session.step_explicit(&slots, &rows).expect("prefill");
-            next_tokens = logits.sample_batch(&greedy, &active).expect("sample");
+        for chunk in prefix.chunks(prefill_chunk) {
+            session
+                .step_explicit(&slots, &vec![chunk; batch_size])
+                .expect("prefill chunk");
         }
-        session.sync().expect("sync prefill");
+        let logits = session
+            .step_explicit(&slots, &vec![last; batch_size])
+            .expect("prefill");
+        let mut next_tokens = logits.sample_batch(&params, &active).expect("sample");
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1e3;
+
+        let ts0 = Instant::now();
+        for _ in 0..sample_steps {
+            std::hint::black_box(logits.sample_batch(&params, &active).expect("sample"));
+        }
+        let sample_us = ts0.elapsed().as_secs_f64() * 1e6 / sample_steps as f64;
 
         let td0 = Instant::now();
         for _ in 0..decode_steps {
             let logits = session
                 .step_decode_slots(&slots, &next_tokens)
                 .expect("decode");
-            next_tokens = logits.sample_batch(&greedy, &active).expect("sample");
+            for (row, rng) in params.iter_mut().zip(&mut rngs) {
+                *row = rng.make_row(sampling);
+            }
+            next_tokens = logits.sample_batch(&params, &active).expect("sample");
         }
-        session.sync().expect("sync decode");
         let decode_ms = td0.elapsed().as_secs_f64() * 1e3;
 
         if iter >= warmup {
             prefill_ms_samples.push(prefill_ms);
-            decode_step_ms_samples.push(decode_ms / (decode_steps as f64));
+            sample_batch_us_samples.push(sample_us);
+            decode_step_ms_samples.push(decode_ms / decode_steps as f64);
         }
     }
 
@@ -159,6 +254,12 @@ fn run_point(
         prompt_len,
         decode_steps,
         cuda_graph,
+        sampling: mode_name(sampling),
+        temperature: sampling.temperature,
+        top_k: sampling.top_k,
+        top_p: sampling.top_p,
+        sample_batch_us_median: median(&sample_batch_us_samples),
+        sample_batch_us_samples,
         prefill_ms_median: p_med,
         prefill_tok_per_s: p_tps,
         decode_step_ms_median: d_med,
@@ -172,10 +273,12 @@ fn run_point(
 
 fn print_row(p: &BenchPoint) {
     println!(
-        "  B={:<2} P={:<4} CG={:<3} | prefill={:7.2} ms ({:8.1} tok/s) | decode={:6.2} ms/step ({:7.1} tok/s agg, {:6.1} tok/s/req, {:5.1} GB/s)",
+        "  B={:<2} P={:<4} CG={:<3} {:<11} | sample={:8.1} us/batch | prefill={:7.2} ms ({:8.1} tok/s) | decode={:6.2} ms/step ({:7.1} tok/s agg, {:6.1} tok/s/req, {:5.1} GB/s)",
         p.batch_size,
         p.prompt_len,
         if p.cuda_graph { "on" } else { "off" },
+        p.sampling,
+        p.sample_batch_us_median,
         p.prefill_ms_median,
         p.prefill_tok_per_s,
         p.decode_step_ms_median,
@@ -185,17 +288,35 @@ fn print_row(p: &BenchPoint) {
     );
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || matches!(args[1].as_str(), "-h" | "--help") {
-        eprint!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
+fn value<T: std::str::FromStr>(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> Result<T, String> {
+    let arg = args
+        .next()
+        .ok_or_else(|| format!("Missing value for {flag}"))?;
+    arg.parse()
+        .map_err(|_| format!("Invalid value {arg:?} for {flag}"))
+}
 
-    let model_dir = PathBuf::from(&args[1]);
+fn run() -> Result<(), String> {
+    let mut args = env::args().skip(1);
+    let model_dir = match args.next() {
+        Some(path) if path != "-h" && path != "--help" => PathBuf::from(path),
+        _ => {
+            eprint!("{USAGE}");
+            return Ok(());
+        }
+    };
     let mut prompts = vec![128usize, 512];
     let mut batches = vec![1usize, 2, 4, 8];
     let mut decode_steps = 64usize;
+    let mut compare_sampling = false;
+    let mut temperature = None;
+    let mut top_k = None;
+    let mut top_p = None;
+    let mut seed = 42u64;
+    let mut sample_steps = 16usize;
     let mut warmup = 2usize;
     let mut runs = 5usize;
     let mut max_context = 2048usize;
@@ -205,73 +326,53 @@ fn main() -> ExitCode {
     let mut compare_graph = false;
     let mut json_out: Option<PathBuf> = None;
 
-    let mut i = 2;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next = |idx: usize| -> String {
-            args.get(idx + 1)
-                .cloned()
-                .unwrap_or_else(|| panic!("Missing value for {flag}"))
-        };
+    while let Some(arg) = args.next() {
+        let flag = arg.as_str();
         match flag {
-            "--prompts" => {
-                prompts = parse_usize_list(&next(i), flag).expect("parse --prompts");
-                i += 2;
-            }
-            "--batches" => {
-                batches = parse_usize_list(&next(i), flag).expect("parse --batches");
-                i += 2;
-            }
-            "--decode-steps" => {
-                decode_steps = next(i).parse().expect("valid --decode-steps");
-                i += 2;
-            }
-            "--warmup" => {
-                warmup = next(i).parse().expect("valid --warmup");
-                i += 2;
-            }
-            "--runs" => {
-                runs = next(i).parse().expect("valid --runs");
-                i += 2;
-            }
-            "--max-context" => {
-                max_context = next(i).parse().expect("valid --max-context");
-                i += 2;
-            }
-            "--prefill-chunk" => {
-                prefill_chunk = next(i).parse().expect("valid --prefill-chunk");
-                i += 2;
-            }
-            "--device" => {
-                device_id = next(i).parse().expect("valid --device");
-                i += 2;
-            }
-            "--no-graph" => {
-                enable_graph = false;
-                i += 1;
-            }
-            "--compare-graph" => {
-                compare_graph = true;
-                i += 1;
-            }
-            "--json" => {
-                json_out = Some(PathBuf::from(next(i)));
-                i += 2;
-            }
-            other => {
-                eprintln!("Unknown option: {other}\n{USAGE}");
-                return ExitCode::FAILURE;
-            }
+            "--prompts" => prompts = parse_usize_list(&value::<String>(&mut args, flag)?, flag)?,
+            "--batches" => batches = parse_usize_list(&value::<String>(&mut args, flag)?, flag)?,
+            "--decode-steps" => decode_steps = value(&mut args, flag)?,
+            "--compare-sampling" => compare_sampling = true,
+            "--temperature" => temperature = Some(value(&mut args, flag)?),
+            "--top-k" => top_k = Some(value(&mut args, flag)?),
+            "--top-p" => top_p = Some(value(&mut args, flag)?),
+            "--seed" => seed = value(&mut args, flag)?,
+            "--sample-steps" => sample_steps = value(&mut args, flag)?,
+            "--warmup" => warmup = value(&mut args, flag)?,
+            "--runs" => runs = value(&mut args, flag)?,
+            "--max-context" => max_context = value(&mut args, flag)?,
+            "--prefill-chunk" => prefill_chunk = value(&mut args, flag)?,
+            "--device" => device_id = value(&mut args, flag)?,
+            "--no-graph" => enable_graph = false,
+            "--compare-graph" => compare_graph = true,
+            "--json" => json_out = Some(value(&mut args, flag)?),
+            _ => return Err(format!("Unknown option {flag}\n{USAGE}")),
         }
     }
 
+    let modes = sampling_modes(compare_sampling, temperature, top_k, top_p)?;
+    if runs == 0 || decode_steps == 0 || sample_steps == 0 {
+        return Err("--runs, --decode-steps, and --sample-steps must be positive".into());
+    }
+    if !(1..=max_context).contains(&prefill_chunk) || batches.iter().any(|&b| b > 16) {
+        return Err("--prefill-chunk must be in 1..=max-context and batches in 1..=16".into());
+    }
+    let config = RunConfig {
+        decode_steps,
+        sample_steps,
+        warmup,
+        runs,
+        seed,
+    };
     let max_batch = *batches.iter().max().unwrap();
     let max_prompt = *prompts.iter().max().unwrap();
-    if max_prompt + decode_steps > max_context {
-        eprintln!(
-            "error: max_prompt ({max_prompt}) + decode_steps ({decode_steps}) > max_context ({max_context})"
-        );
-        return ExitCode::FAILURE;
+    if max_prompt
+        .checked_add(decode_steps)
+        .is_none_or(|len| len > max_context)
+    {
+        return Err(format!(
+            "max_prompt ({max_prompt}) + decode_steps ({decode_steps}) > max_context ({max_context})"
+        ));
     }
 
     let (device_name, sm_major, sm_minor) = device_info(device_id).expect("device_info");
@@ -281,60 +382,47 @@ fn main() -> ExitCode {
     let weight_bytes = model.meta().total_weight_bytes;
 
     println!(
-        "Model: {} | Device: {device_name} (sm_{sm_major}{sm_minor}) | load={load_ms:.1} ms | weights={:.1} MB | decode_steps={decode_steps} warmup={warmup} runs={runs}",
+        "Model: {} | Device: {device_name} (sm_{sm_major}{sm_minor}) | load={load_ms:.1} ms | weights={:.1} MB | decode_steps={decode_steps} warmup={warmup} runs={runs} sample_steps={sample_steps} seed={seed}",
         model.meta().architecture, (weight_bytes as f64) / 1e6
     );
 
-    let mut results = Vec::new();
+    for &mode in &modes {
+        println!(
+            "  {:<11} temperature={} top-k={} top-p={}",
+            mode_name(mode),
+            mode.temperature,
+            mode.top_k,
+            mode.top_p
+        );
+    }
 
+    let mut results = Vec::new();
+    let mut measure = |session: &mut Session, bs, prompt| {
+        for &mode in &modes {
+            let pt = run_point(session, bs, prompt, mode, config);
+            print_row(&pt);
+            results.push(pt);
+        }
+    };
+    let session_config = SessionConfig {
+        max_batch,
+        max_context,
+        max_prefill_chunk: prefill_chunk,
+        enable_cuda_graph: enable_graph,
+    };
     if compare_graph && enable_graph {
         let mut sess_off = model
             .open_session(SessionConfig {
-                max_batch,
-                max_context,
-                max_prefill_chunk: prefill_chunk,
                 enable_cuda_graph: false,
+                ..session_config
             })
             .expect("open session (graph off)");
-        let pt = run_point(
-            &mut sess_off,
-            batches[0],
-            prompts[0],
-            decode_steps,
-            warmup,
-            runs,
-            prefill_chunk,
-            weight_bytes,
-            false,
-        );
-        print_row(&pt);
-        results.push(pt);
+        measure(&mut sess_off, batches[0], prompts[0]);
     }
-
-    let mut session = model
-        .open_session(SessionConfig {
-            max_batch,
-            max_context,
-            max_prefill_chunk: prefill_chunk,
-            enable_cuda_graph: enable_graph,
-        })
-        .expect("open session");
-
+    let mut session = model.open_session(session_config).expect("open session");
     for &p_len in &prompts {
         for &bs in &batches {
-            let pt = run_point(
-                &mut session,
-                bs,
-                p_len,
-                decode_steps,
-                warmup,
-                runs,
-                prefill_chunk,
-                weight_bytes,
-                enable_graph,
-            );
-            print_row(&pt);
-            results.push(pt);
+            measure(&mut session, bs, p_len);
         }
     }
 
@@ -348,6 +436,11 @@ fn main() -> ExitCode {
             weight_bytes,
             max_batch,
             max_context,
+            seed,
+            warmup,
+            runs,
+            sample_steps,
+            prefill_chunk,
             results,
         };
         if let Some(parent) = path.parent() {
@@ -359,5 +452,47 @@ fn main() -> ExitCode {
         println!("Wrote JSON report to {}", path.display());
     }
 
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_sampling_covers_each_mode() {
+        let modes = sampling_modes(true, None, None, None).unwrap();
+        assert_eq!(
+            modes.iter().copied().map(mode_name).collect::<Vec<_>>(),
+            ["greedy", "temperature", "top-k", "top-p", "top-k+p"]
+        );
+        assert_eq!((modes[3].top_k, modes[3].top_p), (0, 0.9));
+        assert_eq!(
+            (modes[4].temperature, modes[4].top_k, modes[4].top_p),
+            (0.7, 40, 0.9)
+        );
+    }
+
+    #[test]
+    fn single_mode_defaults_to_greedy_and_checks_sampling_params() {
+        assert_eq!(
+            mode_name(sampling_modes(false, None, None, None).unwrap()[0]),
+            "greedy"
+        );
+        let custom = sampling_modes(false, Some(0.5), None, Some(0.95)).unwrap();
+        assert_eq!(mode_name(custom[0]), "top-p");
+        assert!(sampling_modes(false, Some(f32::NAN), None, None).is_err());
+        assert!(sampling_modes(true, None, Some(0), None).is_err());
+        assert!(sampling_modes(true, None, None, Some(1.)).is_err());
+    }
 }

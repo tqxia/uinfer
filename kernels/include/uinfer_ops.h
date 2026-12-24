@@ -94,6 +94,25 @@ int uinfer_op_deltanet_bf16(const void *qkv, const void *b, const void *a, void 
 int uinfer_op_argmax_bf16(const void *logits, int64_t *out_tokens, int32_t batch,
                           int32_t vocab_size, void *stream);
 
+// Per-row sampling parameters, copied from the host into kernel launch arguments.
+// temperature == 0 selects greedy decoding. top_k == 0 disables truncation.
+// uniform is an independent draw in [0,1) from the request's RNG.
+typedef struct {
+  float temperature;
+  float top_p;
+  int32_t top_k;
+  float uniform;
+} uinfer_sample_row;
+
+// Batched BF16 sampling, applying top-k before top-p. The workspace is device
+// memory, reusable in stream order. Reserve 1 MiB per row for up to 16 rows.
+// rows and active (NULL for all) are host arrays read only during this call.
+// Inactive tokens are ignored by the caller.
+// Larger batches are processed in groups of 16. Greedy-only calls need no scratch.
+int uinfer_op_sample_bf16(const void *logits, int64_t *out_tokens, const uinfer_sample_row *rows,
+                           const bool *active, int32_t batch, int32_t vocab_size,
+                           void *workspace, size_t workspace_bytes, void *stream);
+
 #ifdef __cplusplus
 }
 #endif
