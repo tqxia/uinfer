@@ -208,7 +208,7 @@ fn run_point(
         let tp0 = Instant::now();
         for chunk in prefix.chunks(prefill_chunk) {
             session
-                .step_explicit(&slots, &vec![chunk; batch_size])
+                .prefill_chunk(&slots, &vec![chunk; batch_size])
                 .expect("prefill chunk");
         }
         let logits = session

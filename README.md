@@ -13,7 +13,7 @@ Every layer outside `runtime/core/src/models/<family>/` is 100% model-independen
   - `src/linear.cu` — Warp-per-row, zero-shared-memory, 128-bit (`uint4`) weight-stationary BF16 GEMV (`M = 1..8`, FP32 accumulation) + `cublasLtMatmul` (`CUBLAS_COMPUTE_32F`) for prefill (`M > 8`) on caller's handle/workspace.
   - `src/norm_act.cu` — `embedding_lookup`, `rmsnorm` (standard `w` and zero-centered `1 + w`), `fused_add_rmsnorm`, `silu_mul`, `gated_rmsnorm`, and `gather_last`.
   - `src/rope_kv.cu` — Fused QKV split + optional Q/K RMSNorm + full/partial RoPE (`head_dim ∈ {128, 256}`, optional interleaved `[q, gate]`) + in-place KV cache write.
-  - `src/attention.cu` — Templated Split-KV FlashDecoding (`head_dim ∈ {128, 256}`, optional fused `* sigmoid(gate)`, CUDA-Graph capturable) and causal online-softmax prefill attention.
+  - `src/attention.cu` — Templated Split-KV FlashDecoding (`head_dim ∈ {128, 256}`, optional fused `* sigmoid(gate)`, CUDA-Graph capturable) and causal online-softmax prefill attention. On SM80+, gated 256-dimensional heads use tiled BF16 Tensor Core attention for batches 1–8 and query widths of at least 64 tokens.
   - `src/deltanet.cu` — PyTorch-free fused decode/short-seq (`< 16`) + `BF16x3` Tensor Core chunked prefill (`>= 16`) GatedDeltaNet kernels with strided packed input and `slot_ids`.
   - `src/sampler.cu` — Batched BF16 greedy argmax with deterministic tie breaking.
   - `src/sampling.cu` — Batched temperature, top-k and top-p sampling. A histogram over BF16 scores and two levels of prefix sums find the cutoffs and the sampled token. The sampler reuses the cuBLASLt workspace on the session stream.
@@ -104,6 +104,9 @@ target/release/uinfer_bench /path/to/model --temperature 0.8 --top-p 0.95 \
 ```
 
 - **Prefill** includes the first sampled token after the final prompt chunk.
+  Intermediate chunks use `Session::prefill_chunk` to update the model state
+  without computing logits. Use `step_explicit` when the chunk's logits are needed.
+  `step_slot` and the scheduler handle intermediate chunks automatically.
 - **Decode** includes the model step, a fresh draw per stochastic request and the return of token IDs.
 - **Sample** measures one batch in isolation on fixed prefill logits and fixed draws, including token readback. Each run averages `--sample-steps` calls (default 16). This timing is separate from prefill and decode.
 
@@ -113,6 +116,13 @@ per step. Combine `--compare-graph` with `--compare-sampling` to compare graph
 settings for every mode at the first prompt length and batch size.
 
 ### Validation
+
+The standalone attention test checks padded rows, non-contiguous slots, cached
+prefixes and partial tiles against an independent causal CPU reference.
+
+```bash
+cargo test --release -p uinfer-core --test prefill -- --ignored
+```
 
 The sampler tests compare against a sorted CPU reference and require only a CUDA device.
 The ordering tests also exercise sampling between graph replays on a loaded model.
@@ -133,7 +143,8 @@ python3 tools/validation/validate.py --model-dir /path/to/model
 - **Release binaries** include `uinfer` (8.8 MiB), `uinfer_serve` (10.6 MiB), `uinfer_bench` (1.9 MiB) and `uinfer_validate` (1.9 MiB). The GPU dependencies are `libcudart.so.13` and `libcublasLt.so.13`.
 - **Validation vs. unmodified HF PyTorch (`<= 5%` rel-L2 & peak-rel policy across short prefill, >600-token chunked prefill, ragged non-contiguous batching `slots=[0, 3, 6]`, and CUDA Graph parity):**
   - **Qwen3-0.6B (`qwen3`):** `0 / 40` failures | worst `rel_l2 = 4.48%` | worst `peak_rel = 2.31%` | `40 / 40` top-1 | CUDA Graph bitwise exact | both greedy continuations 100% exact.
-  - **Qwen3.5-0.8B (`qwen3_5`):** `0 / 40` failures | worst `rel_l2 = 2.51%` | worst `peak_rel = 2.32%` | `40 / 40` top-1 | CUDA Graph bitwise exact.
+  - **Qwen3.5-0.8B** (`qwen3_5`) passed all 40 checks with worst `rel_l2 = 2.47%` and worst `peak_rel = 2.32%`. All top-1 tokens matched and CUDA Graphs produced identical bytes. One of two greedy continuations matched HF exactly. Both were unchanged from `058e94b`.
+  - **Qwen3.5-4B** (`qwen3_5`) passed all 40 checks with worst `rel_l2 = 2.24%` and worst `peak_rel = 1.52%`. All top-1 tokens and both greedy continuations matched. CUDA Graphs on and off produced identical bytes.
 - **Greedy decoding** uses `uinfer_bench` with 64 decode steps. The table shows the median of five runs.
 
 | Model | Batch | Prompt | CUDA Graph | Prefill | Decode | Effective Weight BW |
@@ -160,3 +171,29 @@ The following medians cover two sets of five runs with a 128-token prompt,
 | Top-k | 7.10 | 8.87 | 499.7 | 901.5 |
 | Top-p | 7.17 | 8.87 | 501.0 | 901.7 |
 | Top-k then top-p | 7.11 | 8.99 | 518.4 | 889.5 |
+
+### Qwen3.5-4B BF16 prefill on GB10
+
+Median prefill latency in milliseconds, from `058e94b` to tiled attention
+and cache-only intermediate chunks. Each cell combines two passes of five
+measured runs, with two warmups per configuration. The second pass reversed
+the prompt and batch order. These are direct engine timings for equal-length
+prompts, including the first sampled token. The server schedules prefill
+one chunk at a time across requests.
+
+| Batch | 32 tokens | 128 tokens | 512 tokens | 1,024 tokens |
+|---:|---:|---:|---:|---:|
+| 1 | 41.2 → 41.1 | 47.0 → 46.7 | 78.3 → 71.2 | 172.6 → 134.8 |
+| 2 | 44.2 → 44.2 | 56.2 → 54.9 | 136.1 → 121.6 | 303.5 → 235.1 |
+| 4 | 48.1 → 48.4 | 72.3 → 71.0 | 261.0 → 231.2 | 589.7 → 453.2 |
+| 8 | 58.2 → 57.7 | 124.0 → 120.9 | 525.7 → 467.6 | 1188.1 → 926.0 |
+
+The 32-token case uses the original attention kernel. A 1,024-token prompt
+uses two 512-token chunks. The first chunk stops after updating the last layer's
+cache. Only the final chunk runs the vocabulary projection and produces logits.
+
+```bash
+target/release/uinfer_bench /path/to/Qwen3.5-4B --prompts 32,128,512,1024 \
+  --batches 1,2,3,4,5,6,7,8 --prefill-chunk 512 --max-context 2048 \
+  --warmup 2 --runs 5 --decode-steps 2 --sample-steps 1 --seed 42 --json prefill.json
+```

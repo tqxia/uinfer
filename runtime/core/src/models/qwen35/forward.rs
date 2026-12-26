@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::cuda::{ops, CudaCtx, DecodeGraphCache, GpuBuffer};
 use crate::error::Result;
-use crate::model::{LogitsView, ModelExecutor, SessionConfig, StepInput};
+use crate::model::{LogitsView, ModelExecutor, SessionConfig, StepInput, StepOutput};
 use crate::models::qwen35::config::{LayerKind, Qwen35Config};
 use crate::models::qwen35::weights::{Qwen35MixerWeights, Qwen35Weights};
 
@@ -41,14 +41,13 @@ struct Qwen35Runtime {
 }
 
 impl Qwen35Runtime {
-    fn launch_layers(
-        &self,
-        batch: usize,
-        tokens: usize,
-        has_short: bool,
-        has_long: bool,
-        use_chunked: bool,
-    ) -> Result<()> {
+    fn launch_layers(&self, step: &StepInput<'_>, output: StepOutput) -> Result<()> {
+        let batch = step.batch;
+        let tokens = step.tokens;
+        const CHUNK_THRESHOLD: i32 = 16;
+        let has_short = step.q_lens.iter().any(|&l| l < CHUNK_THRESHOLD);
+        let has_long = step.q_lens.iter().any(|&l| l >= CHUNK_THRESHOLD);
+        let use_chunked = self.ctx.sm_major() >= 8 && tokens >= CHUNK_THRESHOLD as usize;
         let c = &self.cfg;
         let rows = batch * tokens;
         let gdn_qkv = c.gdn_qkv_dim();
@@ -77,6 +76,9 @@ impl Qwen35Runtime {
         )?;
 
         for i in 0..c.num_layers {
+            // Once the last layer updates its persistent state, its output
+            // projection, MLP and LM head cannot affect a later prompt chunk.
+            let cache_only = i + 1 == c.num_layers && output == StepOutput::CacheOnly;
             let lw = &self.weights.layers[i];
             match (&lw.mixer, &self.states[i]) {
                 (
@@ -129,6 +131,9 @@ impl Qwen35Runtime {
                         has_long,
                         use_chunked,
                     )?;
+                    if cache_only {
+                        return Ok(());
+                    }
                     ops::gated_rmsnorm_bf16(
                         &self.ctx,
                         &self.mid_buf,
@@ -192,6 +197,9 @@ impl Qwen35Runtime {
                         true,
                         true,
                     )?;
+                    if cache_only {
+                        return Ok(());
+                    }
                     if tokens == 1 {
                         ops::attention_decode_splitk_bf16(
                             &self.ctx,
@@ -401,6 +409,28 @@ impl Qwen35Executor {
             graphs: DecodeGraphCache::new(scfg.max_batch),
         })
     }
+
+    fn execute(&mut self, step: &StepInput<'_>, output: StepOutput) -> Result<()> {
+        self.rt.ctx.stage_step(
+            step.batch,
+            step.tokens,
+            step.input_ids,
+            step.positions,
+            step.kv_lens,
+            step.q_lens,
+            step.cu_q,
+            step.slot_ids,
+        )?;
+
+        let rt = &self.rt;
+        // The per-batch decode graph always includes the LM head.
+        if output == StepOutput::Logits && step.tokens == 1 && rt.scfg.enable_cuda_graph {
+            self.graphs
+                .run_or_capture(&rt.ctx, step.batch, || rt.launch_layers(step, output))
+        } else {
+            rt.launch_layers(step, output)
+        }
+    }
 }
 
 impl ModelExecutor for Qwen35Executor {
@@ -457,34 +487,12 @@ impl ModelExecutor for Qwen35Executor {
         Ok(())
     }
 
+    fn prefill_chunk(&mut self, step: &StepInput<'_>) -> Result<()> {
+        self.execute(step, StepOutput::CacheOnly)
+    }
+
     fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView<'_>> {
-        self.rt.ctx.stage_step(
-            step.batch,
-            step.tokens,
-            step.input_ids,
-            step.positions,
-            step.kv_lens,
-            step.q_lens,
-            step.cu_q,
-            step.slot_ids,
-        )?;
-
-        if step.tokens == 1 && self.rt.scfg.enable_cuda_graph {
-            let rt = &self.rt;
-            self.graphs
-                .run_or_capture(&rt.ctx, step.batch, || {
-                    rt.launch_layers(step.batch, 1, true, false, false)
-                })?;
-        } else {
-            const CHUNK_THRESHOLD: i32 = 16;
-            let has_short = step.q_lens.iter().any(|&l| l < CHUNK_THRESHOLD);
-            let has_long = step.q_lens.iter().any(|&l| l >= CHUNK_THRESHOLD);
-            let use_chunked =
-                self.rt.ctx.sm_major() >= 8 && (step.tokens as i32) >= CHUNK_THRESHOLD;
-            self.rt
-                .launch_layers(step.batch, step.tokens, has_short, has_long, use_chunked)?;
-        }
-
+        self.execute(step, StepOutput::Logits)?;
         LogitsView::from_bf16(
             &self.rt.ctx,
             &mut self.rt.logits,

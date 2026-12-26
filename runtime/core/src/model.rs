@@ -184,12 +184,20 @@ pub trait ModelBackend: Send + Sync {
     ) -> Result<Box<dyn ModelExecutor>>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepOutput {
+    CacheOnly,
+    Logits,
+}
+
 /// Model-specific per-session state, workspace, and forward execution.
 pub trait ModelExecutor {
     fn cuda_ctx(&self) -> &CudaCtx;
     fn state_bytes(&self) -> usize;
     fn reset_slot(&mut self, slot: usize) -> Result<()>;
     fn reset_all(&mut self) -> Result<()>;
+    /// Advance persistent model state without generating logits.
+    fn prefill_chunk(&mut self, step: &StepInput<'_>) -> Result<()>;
     /// The output borrows the executor, independently of the temporary step inputs.
     fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView<'_>>;
 }
@@ -309,7 +317,22 @@ impl Session {
         Ok(())
     }
 
+    /// Consume an intermediate prompt chunk. The next step sees the updated
+    /// cache, but no logits are computed or exposed for this chunk.
+    pub fn prefill_chunk(&mut self, slots: &[usize], rows: &[&[i64]]) -> Result<()> {
+        self.run_step(slots, rows, |executor, step| executor.prefill_chunk(step))
+    }
+
     pub fn step_explicit(&mut self, slots: &[usize], rows: &[&[i64]]) -> Result<LogitsView<'_>> {
+        self.run_step(slots, rows, |executor, step| executor.forward_step(step))
+    }
+
+    fn run_step<'a, T>(
+        &'a mut self,
+        slots: &[usize],
+        rows: &[&[i64]],
+        execute: impl FnOnce(&'a mut dyn ModelExecutor, &StepInput<'_>) -> Result<T>,
+    ) -> Result<T> {
         let batch = slots.len();
         require_kind(
             batch >= 1 && batch <= self.scfg.max_batch && rows.len() == batch,
@@ -375,12 +398,12 @@ impl Session {
             cu_q: &cu_q,
             slot_ids: &slot_ids,
         };
-        let logits = self.executor.forward_step(&step)?;
+        let output = execute(self.executor.as_mut(), &step)?;
 
         for (&slot, &toks) in slots.iter().zip(rows.iter()) {
             self.slot_positions[slot] += toks.len();
         }
-        Ok(logits)
+        Ok(output)
     }
 
     pub fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<LogitsView<'_>> {
@@ -393,7 +416,7 @@ impl Session {
             )
         })?;
         for chunk in chunks {
-            self.step_explicit(&[slot], &[chunk])?;
+            self.prefill_chunk(&[slot], &[chunk])?;
         }
         self.step_explicit(&[slot], &[last])
     }

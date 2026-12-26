@@ -41,6 +41,7 @@ pub trait BatchBackend {
     fn max_batch(&self) -> usize;
     fn vocab_size(&self) -> usize;
     fn reset_slot(&mut self, slot: usize) -> Result<()>;
+    fn prefill_chunk(&mut self, slot: usize, tokens: &[i64]) -> Result<()>;
     fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<Self::Logits<'_>>;
     fn step_decode_slots(&mut self, slots: &[usize], tokens: &[i64]) -> Result<Self::Logits<'_>>;
     /// Consume the output without borrowing the backend a second time.
@@ -82,6 +83,10 @@ impl BatchBackend for SessionBackend {
 
     fn reset_slot(&mut self, slot: usize) -> Result<()> {
         self.session.reset_slot(slot)
+    }
+
+    fn prefill_chunk(&mut self, slot: usize, tokens: &[i64]) -> Result<()> {
+        self.session.prefill_chunk(&[slot], &[tokens])
     }
 
     fn step_slot(&mut self, slot: usize, tokens: &[i64]) -> Result<LogitsView<'_>> {
@@ -349,11 +354,13 @@ impl<B: BatchBackend> Scheduler<B> {
         if needs_reset {
             self.backend.reset_slot(slot)?;
         }
-        let logits = self.backend.step_slot(slot, &chunk)?;
-        self.metrics
-            .record_prefill(chunk.len() as u64, t0.elapsed().as_nanos() as u64);
-
+        let record_prefill = || {
+            self.metrics
+                .record_prefill(chunk.len() as u64, t0.elapsed().as_nanos() as u64);
+        };
         if !is_final {
+            self.backend.prefill_chunk(slot, &chunk)?;
+            record_prefill();
             let entry = self.slots[slot].as_mut().unwrap();
             if let SlotPhase::Prefilling {
                 offset,
@@ -366,6 +373,8 @@ impl<B: BatchBackend> Scheduler<B> {
             return Ok(());
         }
 
+        let logits = self.backend.step_slot(slot, &chunk)?;
+        record_prefill();
         let sample_row = {
             let entry = self.slots[slot].as_mut().unwrap();
             entry.rng.make_row(entry.request.sampling)
@@ -463,6 +472,7 @@ mod tests {
         max_context: usize,
         max_prefill: usize,
         prefill_calls: Vec<usize>,
+        cache_only_calls: Vec<usize>,
         decode_calls: Vec<Vec<usize>>,
         resets: Vec<usize>,
     }
@@ -474,6 +484,7 @@ mod tests {
                 max_context: 128,
                 max_prefill: 4,
                 prefill_calls: Vec::new(),
+                cache_only_calls: Vec::new(),
                 decode_calls: Vec::new(),
                 resets: Vec::new(),
             }
@@ -497,6 +508,11 @@ mod tests {
         }
         fn reset_slot(&mut self, slot: usize) -> Result<()> {
             self.resets.push(slot);
+            Ok(())
+        }
+        fn prefill_chunk(&mut self, slot: usize, _tokens: &[i64]) -> Result<()> {
+            self.prefill_calls.push(slot);
+            self.cache_only_calls.push(slot);
             Ok(())
         }
         fn step_slot(&mut self, slot: usize, _tokens: &[i64]) -> Result<usize> {
@@ -582,6 +598,7 @@ mod tests {
             assert!(sched.step().unwrap());
         }
         assert_eq!(sched.backend.prefill_calls, [0, 1, 2, 0, 2, 0]);
+        assert_eq!(sched.backend.cache_only_calls, [0, 2, 0]);
         assert!(!sched.has_work());
     }
 

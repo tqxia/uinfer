@@ -47,16 +47,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=UINFER_CUDA_ARCH");
-    println!("cargo:rerun-if-changed={}", include_dir.join("uinfer_ops.h").display());
-    println!("cargo:rerun-if-changed={}", src_dir.join("internal.cuh").display());
-
-    let header_mtime = [
-        mtime(&include_dir.join("uinfer_ops.h")),
-        mtime(&src_dir.join("internal.cuh")),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
+    let headers = [
+        include_dir.join("uinfer_ops.h"),
+        src_dir.join("internal.cuh"),
+        src_dir.join("mma.cuh"),
+    ];
+    for header in &headers {
+        println!("cargo:rerun-if-changed={}", header.display());
+    }
+    let header_mtime = headers.iter().filter_map(|path| mtime(path)).max();
 
     let sources = [
         "linear",

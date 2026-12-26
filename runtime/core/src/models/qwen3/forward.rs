@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::cuda::{ops, CudaCtx, DecodeGraphCache, GpuBuffer};
 use crate::error::Result;
-use crate::model::{LogitsView, ModelExecutor, SessionConfig, StepInput};
+use crate::model::{LogitsView, ModelExecutor, SessionConfig, StepInput, StepOutput};
 use crate::models::qwen3::config::Qwen3Config;
 use crate::models::qwen3::weights::Qwen3Weights;
 
@@ -33,7 +33,9 @@ struct Qwen3Runtime {
 }
 
 impl Qwen3Runtime {
-    fn launch_layers(&self, batch: usize, tokens: usize) -> Result<()> {
+    fn launch_layers(&self, step: &StepInput<'_>, output: StepOutput) -> Result<()> {
+        let batch = step.batch;
+        let tokens = step.tokens;
         let c = &self.cfg;
         let rows = batch * tokens;
         let attn_packed = c.attn_packed_dim();
@@ -61,6 +63,9 @@ impl Qwen3Runtime {
 
         // 2. 28 Full-Attention layers (GQA + Q/K norm + full RoPE, no output gate)
         for i in 0..c.num_layers {
+            // Once the last layer updates its persistent state, its output
+            // projection, MLP and LM head cannot affect a later prompt chunk.
+            let cache_only = i + 1 == c.num_layers && output == StepOutput::CacheOnly;
             let lw = &self.weights.layers[i];
             let kv = &self.kv_states[i];
 
@@ -93,6 +98,9 @@ impl Qwen3Runtime {
                 false, // no output gate
                 false, // standard RMSNorm
             )?;
+            if cache_only {
+                return Ok(());
+            }
             if tokens == 1 {
                 ops::attention_decode_splitk_bf16(
                     &self.ctx,
@@ -275,6 +283,28 @@ impl Qwen3Executor {
             graphs: DecodeGraphCache::new(scfg.max_batch),
         })
     }
+
+    fn execute(&mut self, step: &StepInput<'_>, output: StepOutput) -> Result<()> {
+        self.rt.ctx.stage_step(
+            step.batch,
+            step.tokens,
+            step.input_ids,
+            step.positions,
+            step.kv_lens,
+            step.q_lens,
+            step.cu_q,
+            step.slot_ids,
+        )?;
+
+        let rt = &self.rt;
+        // The per-batch decode graph always includes the LM head.
+        if output == StepOutput::Logits && step.tokens == 1 && rt.scfg.enable_cuda_graph {
+            self.graphs
+                .run_or_capture(&rt.ctx, step.batch, || rt.launch_layers(step, output))
+        } else {
+            rt.launch_layers(step, output)
+        }
+    }
 }
 
 impl ModelExecutor for Qwen3Executor {
@@ -303,26 +333,12 @@ impl ModelExecutor for Qwen3Executor {
         Ok(())
     }
 
+    fn prefill_chunk(&mut self, step: &StepInput<'_>) -> Result<()> {
+        self.execute(step, StepOutput::CacheOnly)
+    }
+
     fn forward_step(&mut self, step: &StepInput<'_>) -> Result<LogitsView<'_>> {
-        self.rt.ctx.stage_step(
-            step.batch,
-            step.tokens,
-            step.input_ids,
-            step.positions,
-            step.kv_lens,
-            step.q_lens,
-            step.cu_q,
-            step.slot_ids,
-        )?;
-
-        if step.tokens == 1 && self.rt.scfg.enable_cuda_graph {
-            let rt = &self.rt;
-            self.graphs
-                .run_or_capture(&rt.ctx, step.batch, || rt.launch_layers(step.batch, 1))?;
-        } else {
-            self.rt.launch_layers(step.batch, step.tokens)?;
-        }
-
+        self.execute(step, StepOutput::Logits)?;
         LogitsView::from_bf16(
             &self.rt.ctx,
             &mut self.rt.logits,

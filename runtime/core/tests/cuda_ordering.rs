@@ -178,3 +178,30 @@ fn sampling_between_graph_replays_preserves_logits() -> Result<()> {
     assert_same_logits(&run(false)?, &run(true)?);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a CUDA device and UINFER_TEST_MODEL"]
+fn cache_only_prefill_matches_full_steps_across_graph_replays() -> Result<()> {
+    let mut s = Model::load(std::env::var("UINFER_TEST_MODEL").unwrap(), 0)?.open_session(
+        SessionConfig {
+            max_batch: 4,
+            max_context: 256,
+            max_prefill_chunk: 128,
+            enable_cuda_graph: true,
+        },
+    )?;
+    let slots = [3, 1];
+    let prompt: Vec<_> = (100..197).collect();
+    let rows: [&[i64]; 2] = [&prompt, &prompt[..17]];
+    let bridge: [&[i64]; 2] = [&[300], &[500]];
+    s.step_explicit(&slots, &rows)?;
+    s.step_explicit(&slots, &bridge)?;
+    let expected = s.step_decode_slots(&slots, &[123, 456])?.read_f32()?;
+    s.reset_all()?;
+    s.prefill_chunk(&slots, &rows)?;
+    // A one-token prefix must not overwrite or reuse the cached logits graph.
+    s.prefill_chunk(&slots, &bridge)?;
+    let actual = s.step_decode_slots(&slots, &[123, 456])?.read_f32()?;
+    assert_same_logits(&expected, &actual);
+    Ok(())
+}

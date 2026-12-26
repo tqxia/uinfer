@@ -1,4 +1,4 @@
-#include "internal.cuh"
+#include "mma.cuh"
 
 #include <cmath>
 
@@ -387,6 +387,170 @@ __global__ void attention_prefill_kernel(
   }
 }
 
+// A zero-byte source makes cp.async fill the entire 16-byte vector with zero.
+__device__ __forceinline__ void copy_tile_vec(__nv_bfloat16 *dst, const __nv_bfloat16 *src,
+                                               bool live) {
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+               :: "r"(uinfer::smem_u32addr(dst)), "l"(src), "r"(live ? 16 : 0) : "memory");
+#endif
+}
+
+// One warp owns 16 queries. Warps in a block share each 16-row K/V tile,
+// keeping Q, the online softmax and the output accumulators in registers.
+constexpr int kQueryTile = 32;
+constexpr int kPrefillWarps = kQueryTile / 16;
+
+template <int D>
+__global__ void attention_prefill_tiled_kernel(
+    const __nv_bfloat16 *__restrict__ q_buf, const __nv_bfloat16 *__restrict__ k_cache,
+    const __nv_bfloat16 *__restrict__ v_cache, const __nv_bfloat16 *__restrict__ gate_proj_buf,
+    const int32_t *__restrict__ kv_lens, const int32_t *__restrict__ q_lens,
+    const int32_t *__restrict__ slot_ids, __nv_bfloat16 *__restrict__ out, int32_t tokens,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t gate_proj_stride, int32_t max_context,
+    float scale) {
+  __shared__ __align__(16) __nv_bfloat16 tile[kQueryTile * D];
+  auto *keys = tile;
+  auto *values = tile + 16 * D;
+  const int h = blockIdx.x, b = blockIdx.z;
+  // Launch the longest causal tiles first.
+  const int base = (gridDim.y - 1 - blockIdx.y) * kQueryTile;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  // Each group of four lanes owns two MMA rows (row, row + 8).
+  const int row = base + warp * 16 + lane / 4, col = (lane % 4) * 2;
+  const int q_len = q_lens[b], prefix = kv_lens[b] - q_len;
+  const int limit = base < q_len ? prefix + min(base + kQueryTile, q_len) : 0;
+  const int kvh = h / (num_q_heads / num_kv_heads);
+  const int64_t cache = (static_cast<int64_t>(slot_ids[b]) * num_kv_heads + kvh) * max_context * D;
+  const int64_t token0 = static_cast<int64_t>(b) * tokens;
+  const int stride = num_q_heads * D;
+
+  // Load complete rows before distributing each 16 x 16 Q fragment across a warp.
+#pragma unroll
+  for (int v = threadIdx.x; v < kQueryTile * D / 8; v += 32 * kPrefillWarps) {
+    const int r = v / (D / 8), c = (v % (D / 8)) * 8;
+    const int64_t src = (token0 + min(base + r, tokens - 1)) * stride + h * D + c;
+    const int dst = r * D + uinfer::swz_bf16<D>(r, c);
+    *reinterpret_cast<uint4 *>(tile + dst) = *reinterpret_cast<const uint4 *>(q_buf + src);
+  }
+  __syncthreads();
+  uint32_t q[D / 16][4];
+#pragma unroll
+  for (int k = 0; k < D / 16; ++k) {
+    uinfer::ldmatrix_A_row<D>(tile, warp * 16, k * 16, lane, q[k][0], q[k][1], q[k][2], q[k][3]);
+  }
+  __syncthreads();
+
+  float acc[D / 8][4] = {};
+  float m[2] = {-INFINITY, -INFINITY}, sum[2] = {};
+  for (int pos = 0; pos < limit; pos += 16) {
+#pragma unroll
+    for (int v = threadIdx.x; v < 16 * D / 8; v += 32 * kPrefillWarps) {
+      const int r = v / (D / 8), c = (v % (D / 8)) * 8;
+      const int dst = r * D + uinfer::swz_bf16<D>(r, c);
+      const int64_t src = cache + static_cast<int64_t>(pos + r) * D + c;
+      const bool live = pos + r < limit;
+      copy_tile_vec(keys + dst, k_cache + (live ? src : cache), live);
+      copy_tile_vec(values + dst, v_cache + (live ? src : cache), live);
+    }
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
+    __syncthreads();
+
+    float scores[2][4] = {};
+#pragma unroll
+    for (int k = 0; k < D / 16; ++k) {
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        uint32_t k0, k1;
+        uinfer::ldmatrix_B_rowBT<D>(keys, n * 8, k * 16, lane, k0, k1);
+        auto &s = scores[n];
+        uinfer::mma_m16n8k16_bf16(s[0], s[1], s[2], s[3], q[k][0], q[k][1], q[k][2],
+                                   q[k][3], k0, k1);
+      }
+    }
+
+    // Online softmax across K tiles. Only the valid query rows are written
+    // back, but all lanes participate in every shuffle and MMA instruction.
+    uint32_t hi[4], lo[4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int end = prefix + row + i * 8 + 1;
+      float p[4];
+      float mx = m[i];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int key = pos + col + (j / 2) * 8 + j % 2;
+        p[j] = key < end ? scores[j / 2][2 * i + j % 2] * scale : -INFINITY;
+        mx = fmaxf(mx, p[j]);
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float alpha = expf(m[i] - mx);
+      m[i] = mx;
+      float total = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        p[j] = expf(p[j] - mx);
+        total += p[j];
+      }
+      total += __shfl_xor_sync(0xffffffffu, total, 1);
+      total += __shfl_xor_sync(0xffffffffu, total, 2);
+      sum[i] = sum[i] * alpha + total;
+      // Preserve the low bits of FP32 softmax weights in a second BF16 product.
+      uinfer::split_pack_bf16x2(p[0], p[1], hi[i], lo[i]);
+      uinfer::split_pack_bf16x2(p[2], p[3], hi[i + 2], lo[i + 2]);
+#pragma unroll
+      for (int n = 0; n < D / 8; ++n) {
+        acc[n][2 * i] *= alpha;
+        acc[n][2 * i + 1] *= alpha;
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < D / 8; ++n) {
+      uint32_t v0, v1;
+      uinfer::ldmatrix_B_rowB<D>(values, 0, n * 8, lane, v0, v1);
+      auto &a = acc[n];
+      uinfer::mma_m16n8k16_bf16(a[0], a[1], a[2], a[3], hi[0], hi[1], hi[2], hi[3], v0, v1);
+      uinfer::mma_m16n8k16_bf16(a[0], a[1], a[2], a[3], lo[0], lo[1], lo[2], lo[3], v0, v1);
+    }
+    __syncthreads();
+  }
+
+  // Reuse shared memory to repack MMA results for vectorized gate and output access.
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int r = row - base + i * 8;
+    const float inv = base + r < q_len ? 1.0f / sum[i] : 0.0f;
+#pragma unroll
+    for (int n = 0; n < D / 8; ++n) {
+      const int dst = r * D + uinfer::swz_bf16<D>(r, n * 8 + col);
+      *reinterpret_cast<__nv_bfloat162 *>(tile + dst) =
+          __floats2bfloat162_rn(acc[n][2 * i] * inv, acc[n][2 * i + 1] * inv);
+    }
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int v = threadIdx.x; v < kQueryTile * D / 8; v += 32 * kPrefillWarps) {
+    const int r = v / (D / 8), c = (v % (D / 8)) * 8;
+    const int t = base + r;
+    if (t >= tokens)
+      continue;
+    const int64_t tok = token0 + t;
+    float a[8] = {};
+    if (t < q_len) {
+      float gate[8];
+      load_bf16_vec<8>(gate_proj_buf + tok * gate_proj_stride + (2 * h + 1) * D + c, gate);
+      load_bf16_vec<8>(tile + r * D + uinfer::swz_bf16<D>(r, c), a);
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        a[j] *= __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-gate[j]))));
+    }
+    store_bf16_vec<8>(out + tok * stride + h * D + c, a);
+  }
+}
+
 template <int kHeadDim>
 int dispatch_decode(const __nv_bfloat16 *q, const __nv_bfloat16 *kc, const __nv_bfloat16 *vc,
                     const __nv_bfloat16 *gate_buf, const int32_t *kv_lens, const int32_t *q_lens,
@@ -419,6 +583,19 @@ int dispatch_prefill(const __nv_bfloat16 *q, const __nv_bfloat16 *kc, const __nv
                      const int32_t *slot_ids, __nv_bfloat16 *out, int32_t batch, int32_t tokens,
                      int32_t hq, int32_t hkv, int32_t gate_stride, int32_t max_ctx, float scale,
                      cudaStream_t stream) {
+  // build.rs compiles for one architecture. Short prompts benefit less from
+  // tiling, and the vectorized gate loads require 16-byte row alignment.
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ >= 800
+  if constexpr (kHeadDim == 256) {
+    if (gate_buf && gate_stride % 8 == 0 && tokens >= 64 && batch <= 8) {
+      const dim3 tiles(hq, (tokens + kQueryTile - 1) / kQueryTile, batch);
+      attention_prefill_tiled_kernel<kHeadDim><<<tiles, 32 * kPrefillWarps, 0, stream>>>(
+          q, kc, vc, gate_buf, kv_lens, q_lens, slot_ids, out, tokens, hq, hkv, gate_stride,
+          max_ctx, scale);
+      return static_cast<int>(cudaGetLastError());
+    }
+  }
+#endif
   const dim3 grid(static_cast<unsigned int>(hq), static_cast<unsigned int>(tokens),
                   static_cast<unsigned int>(batch));
   const dim3 block(32, kDecWarps);
