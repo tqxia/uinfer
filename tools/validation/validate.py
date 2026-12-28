@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Dev-only validation harness: unmodified HF PyTorch vs native uinfer.
+"""Dev-only validation harness: HF PyTorch vs native uinfer.
 
 Auto-dispatches by config.json `model_type` (currently `qwen3` and `qwen3_5`).
 PyTorch is used ONLY here as the external numerical oracle; uinfer binaries link
 neither PyTorch/LibTorch nor Python.
 
 Policy:
-  - Required: matched-input logit rel_l2 <= 5.0% and peak_rel <= 5.0%
+  - Required: matched-input, matched-weight logit rel_l2 <= 5.0% and peak_rel <= 5.0%
   - Required: CUDA Graph vs non-graph decode logits bitwise identical
+  - Also report drift from the original BF16 model for compressed weights.
   - Diagnostic: top-1 token agreement and greedy continuation match
 """
 
@@ -74,6 +75,43 @@ def load_hf_reference(model_dir: Path) -> tuple[str, torch.nn.Module, list[int]]
         return model_type, model.eval().requires_grad_(False).to("cuda"), eos
 
     raise ValueError(f"Unsupported model_type in validator: {model_type!r}")
+
+
+@torch.no_grad()
+def quantize_reference(model: torch.nn.Module, weight_format: str) -> None:
+    """Independent PyTorch round trip for the transformer projections only."""
+    limit = 448.0 if weight_format == "fp8" else 127.0
+    for layer in model.model.layers.modules():
+        if not isinstance(layer, torch.nn.Linear):
+            continue
+        w = layer.weight.float()
+        peak = w.abs().amax(dim=1, keepdim=True)
+        scale = peak / torch.full_like(peak, limit)
+        scale[peak == 0] = 1.0
+        scaled = w / scale
+        if weight_format == "fp8":
+            codes = scaled.clamp(-limit, limit).to(torch.float8_e4m3fn).float()
+        else:
+            codes = scaled.round().clamp(-limit, limit)
+        layer.weight.copy_(codes * scale)
+
+
+def teacher_references(model: torch.nn.Module, cases: list[dict]) -> dict:
+    # All steps of a case use the same ordered slots. Share HF traces across
+    # batches when both the prompt and forced continuation match.
+    cache = {}
+    refs = {}
+    for case in cases:
+        steps = case["steps"]
+        rows = []
+        for r in range(len(steps[0]["rows"])):
+            chunks = [step["rows"][r] for step in steps]
+            key = tuple(map(tuple, chunks))
+            if key not in cache:
+                cache[key] = run_hf_teacher_row(model, chunks)
+            rows.append(cache[key])
+        refs[case["name"]] = rows
+    return refs
 
 
 def metrics(actual: np.ndarray, ref: np.ndarray) -> dict:
@@ -143,6 +181,9 @@ def main() -> int:
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--binary", type=Path, default=Path("target/release/uinfer_validate"))
     ap.add_argument("--work-dir", type=Path, default=Path("work/validation"))
+    ap.add_argument("--weight-format", choices=("bf16", "fp8", "int8"), default="bf16")
+    ap.add_argument("--check-batches", action="store_true",
+                    help="Also validate batches 1, 2, 4 and 8 with 128 and 512 token prompts")
     args = ap.parse_args()
 
     print(f"Model dir : {args.model_dir}")
@@ -222,21 +263,6 @@ def main() -> int:
     long_c0, long_c1 = p_long[:512], p_long[512:]
     long_dec = g_math_hf[:8]
 
-    hf_refs = {
-        "scalar_short": {0: run_hf_teacher_row(hf, [short_prompt] + [[t] for t in short_dec])},
-        "scalar_long_chunked": {
-            0: run_hf_teacher_row(hf, [long_c0, long_c1] + [[t] for t in long_dec])
-        },
-        "batch_ragged_noncontig": {
-            0: run_hf_teacher_row(hf, [short_prompt] + [[t] for t in short_dec[:6]]),
-            1: run_hf_teacher_row(hf, [p_capital] + [[t] for t in g_capital_hf[:6]]),
-            2: run_hf_teacher_row(hf, [p_math] + [[t] for t in g_math_hf[:6]]),
-        },
-    }
-
-    del hf
-    torch.cuda.empty_cache()
-
     teacher_cases = [
         {
             "name": "scalar_short",
@@ -271,6 +297,27 @@ def main() -> int:
         },
     ]
 
+    if args.check_batches:
+        for length in (128, 512):
+            prompt = [100 + i % 500 for i in range(length)]
+            for batch in (1, 2, 4, 8):
+                slots = list(range(batch))
+                steps = [{"slots": slots, "rows": [prompt] * batch, "save_logits": True}]
+                for i in range(4):
+                    rows = [[100 + (length + r + i) % 500] for r in slots]
+                    steps.append({"slots": slots, "rows": rows, "save_logits": True})
+                teacher_cases.append({"name": f"p{length}_b{batch}", "steps": steps})
+
+    # Keep the original model's teacher tokens fixed across formats. This
+    # separates quantization drift from error in the native implementation.
+    original = teacher_references(hf, teacher_cases)
+    hf_refs = original
+    if args.weight_format != "bf16":
+        quantize_reference(hf, args.weight_format)
+        hf_refs = teacher_references(hf, teacher_cases)
+    del hf
+    torch.cuda.empty_cache()
+
     greedy_cases = [
         {"name": "capital", "prompt": p_capital, "max_new_tokens": 32, "eos_ids": eos_ids},
         {"name": "math", "prompt": p_math, "max_new_tokens": 32, "eos_ids": eos_ids},
@@ -278,6 +325,7 @@ def main() -> int:
 
     base_manifest = {
         "model_dir": str(args.model_dir),
+        "weight_format": args.weight_format,
         "device_id": 0,
         "max_batch": 8,
         "max_context": 2048,
@@ -286,8 +334,11 @@ def main() -> int:
         "greedy_cases": greedy_cases,
     }
 
-    dir_graph = args.work_dir / model_type / "graph_on"
-    dir_nograph = args.work_dir / model_type / "graph_off"
+    root = args.work_dir / model_type
+    if args.weight_format != "bf16":
+        root /= args.weight_format
+    dir_graph = root / "graph_on"
+    dir_nograph = root / "graph_off"
     res_graph = run_native(args.binary, dict(base_manifest, enable_cuda_graph=True), dir_graph)
     res_nograph = run_native(args.binary, dict(base_manifest, enable_cuda_graph=False), dir_nograph)
 
@@ -298,6 +349,11 @@ def main() -> int:
         f" | state(B=8,C=2048)={res_graph['state_bytes']/1e6:.1f} MB"
     )
 
+    for result in (res_graph, res_nograph):
+        if result.get("weight_format") != args.weight_format:
+            raise RuntimeError("Unexpected native weight format, rebuild uinfer_validate")
+
+    checks = []
     failures = 0
     total_checks = 0
     worst_rel_l2 = 0.0
@@ -305,21 +361,25 @@ def main() -> int:
     top1_matches = 0
     graph_bitwise_ok = True
 
-    for tc_g, tc_ng in zip(res_graph["teacher_results"], res_nograph["teacher_results"]):
+    for tc_g, tc_ng in zip(res_graph["teacher_results"], res_nograph["teacher_results"], strict=True):
         cname = tc_g["name"]
-        for sg, sng in zip(tc_g["steps"], tc_ng["steps"]):
+        for sg, sng in zip(tc_g["steps"], tc_ng["steps"], strict=True):
             si = sg["step_idx"]
             b = sg["batch"]
             v = sg["vocab_size"]
             arr_g = np.fromfile(dir_graph / sg["logits_file"], dtype=np.float32).reshape(b, v)
             arr_ng = np.fromfile(dir_nograph / sng["logits_file"], dtype=np.float32).reshape(b, v)
-            if not np.array_equal(arr_g, arr_ng):
+            identical = arr_g.tobytes() == arr_ng.tobytes()
+            if not identical:
                 graph_bitwise_ok = False
                 failures += 1
                 print(f"  [FAIL] {cname} step {si}: CUDA Graph vs non-graph mismatch")
             for r in range(b):
                 ref = hf_refs[cname][r][si]
                 m = metrics(arr_g[r], ref)
+                baseline = m if hf_refs is original else metrics(arr_g[r], original[cname][r][si])
+                checks.append(dict(case=cname, step=si, batch=b, row=r, graph_bitwise=identical,
+                                   matched=m, bf16=baseline))
                 total_checks += 1
                 worst_rel_l2 = max(worst_rel_l2, m["rel_l2"])
                 worst_peak_rel = max(worst_peak_rel, m["peak_rel"])
@@ -337,12 +397,26 @@ def main() -> int:
     for gc in res_graph["greedy_results"]:
         ref_toks = hf_greedy_map[gc["name"]]
         got_toks = gc["generated"]
-        print(f"  Greedy [{gc['name']}] exact={got_toks == ref_toks}")
+        print(f"  Greedy vs BF16 [{gc['name']}] exact={got_toks == ref_toks}")
         print(f"    uinfer: {tok.decode(got_toks)!r}")
         print(f"    hf    : {tok.decode(ref_toks)!r}")
 
+    report = dict(weight_format=args.weight_format, threshold=REL_LIMIT,
+                  checks=checks, graph_bitwise=graph_bitwise_ok, greedy_bf16=hf_greedy_map,
+                  generated={gc["name"]: gc["generated"] for gc in res_graph["greedy_results"]})
+    (root / "validation.json").write_text(json.dumps(report, indent=2))
+    if hf_refs is not original:
+        drift = [c["bf16"] for c in checks]
+        passed = sum(m["finite"] and max(m["rel_l2"], m["peak_rel"]) <= REL_LIMIT for m in drift)
+        top1 = sum(m["ref_top1"] == m["actual_top1"] for m in drift)
+        print(
+            f"=== DRIFT vs original BF16 === within_limit={passed}/{total_checks} "
+            f"worst_rel_l2={max(m['rel_l2'] for m in drift)*100:.4f}% "
+            f"worst_peak_rel={max(m['peak_rel'] for m in drift)*100:.4f}% "
+            f"top1={top1}/{total_checks}"
+        )
     print(
-        f"=== SUMMARY ({model_type}) === checks={total_checks} failures={failures} "
+        f"=== SUMMARY ({model_type}, matched {args.weight_format}) === checks={total_checks} failures={failures} "
         f"worst_rel_l2={worst_rel_l2*100:.4f}% worst_peak_rel={worst_peak_rel*100:.4f}% "
         f"top1={top1_matches}/{total_checks} graph_bitwise={graph_bitwise_ok}"
     )

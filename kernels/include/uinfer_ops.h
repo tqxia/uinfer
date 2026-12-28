@@ -24,6 +24,16 @@ int uinfer_op_linear_bf16(const void *x, const void *w, void *out, int32_t M, in
                           void *cublaslt_handle, void *workspace, size_t workspace_bytes,
                           void *stream);
 
+// W8A16: BF16 [N,K] -> one E4M3 (fp8=true) or signed INT8 byte per weight,
+// with one FP32 dequantization scale per output channel. K must be divisible by 8.
+// The linear op consumes BF16 activations and writes BF16 results. For M>8
+// reserve at least 8 MiB of workspace for BF16 tiles in addition to cuBLASLt.
+int uinfer_op_quantize_w8(const void *src, void *dst, float *scales, int32_t N, int32_t K,
+                          bool fp8, void *stream);
+int uinfer_op_linear_w8a16(const void *x, const void *w, const float *scales, void *out,
+                           int32_t M, int32_t N, int32_t K, bool fp8, void *cublaslt_handle,
+                           void *workspace, size_t workspace_bytes, void *stream);
+
 // Embedding lookup: out[b, t, :] = embed_table[input_ids[b, t], :] for t < q_lens[b], else 0
 int uinfer_op_embedding_lookup_bf16(const void *embed_table, const int64_t *input_ids,
                                     const int32_t *q_lens, void *out, int32_t batch,

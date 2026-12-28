@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::WeightFormat;
 use crate::model::{ModelBackend, ModelExecutor, ModelMeta, SessionConfig};
 use crate::models::qwen3::config::Qwen3Config;
 use crate::models::qwen3::forward::Qwen3Executor;
@@ -18,9 +19,13 @@ pub struct Qwen3Backend {
 }
 
 impl Qwen3Backend {
-    pub fn load(dir: &Path, root_config: &serde_json::Value) -> Result<Box<dyn ModelBackend>> {
+    pub fn load(
+        dir: &Path,
+        root_config: &serde_json::Value,
+        format: WeightFormat,
+    ) -> Result<Box<dyn ModelBackend>> {
         let cfg = Qwen3Config::from_json(dir, root_config)?;
-        let weights = Arc::new(Qwen3Weights::load(dir, &cfg)?);
+        let weights = Arc::new(Qwen3Weights::load(dir, &cfg, format)?);
         let meta = ModelMeta {
             architecture: "qwen3",
             num_layers: cfg.num_layers,

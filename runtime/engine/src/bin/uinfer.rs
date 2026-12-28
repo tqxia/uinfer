@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use uinfer_core::{Model, SampleRow, SessionConfig};
+use uinfer_core::{Model, SampleRow, SessionConfig, WeightFormat};
 use uinfer_engine::{BundleTokenizer, ChatMessage, StreamDecoder, StreamStep};
 
 const USAGE: &str = "\
@@ -22,6 +22,7 @@ Options:
   --seed N                RNG seed for stochastic sampling
   --no-chat-template      Send raw prompt without chat template
   --disable-cuda-graph    Disable CUDA Graph capture for decode
+  --weight-format NAME    Transformer weights: bf16 (default), fp8, int8
   --device N              CUDA device index (default: 0)
 ";
 
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
     let mut seed: Option<u64> = None;
     let mut use_chat = true;
     let mut cuda_graph = true;
+    let mut weight_format = WeightFormat::default();
     let mut device_id = 0i32;
 
     let mut i = 2;
@@ -77,6 +79,16 @@ fn main() -> ExitCode {
             }
             "--no-chat-template" => use_chat = false,
             "--disable-cuda-graph" => cuda_graph = false,
+            "--weight-format" => {
+                i += 1;
+                match args.get(i).map(String::as_str).unwrap_or("").parse() {
+                    Ok(format) => weight_format = format,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             "--device" => {
                 i += 1;
                 device_id = args[i].parse().expect("valid --device");
@@ -94,7 +106,7 @@ fn main() -> ExitCode {
     }
 
     let t_load = Instant::now();
-    let model = Model::load(&model_dir, device_id).expect("load model");
+    let model = Model::load_with_format(&model_dir, device_id, weight_format).expect("load model");
     let tok = std::sync::Arc::new(
         BundleTokenizer::load(&model_dir, &model.meta().eos_token_ids, model.meta().extra_eos_tokens).expect("load tokenizer"),
     );

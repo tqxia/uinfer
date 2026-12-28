@@ -38,7 +38,6 @@ impl Qwen3Runtime {
         let tokens = step.tokens;
         let c = &self.cfg;
         let rows = batch * tokens;
-        let attn_packed = c.attn_packed_dim();
         let attn_scale = 1.0f32 / (c.head_dim as f32).sqrt();
 
         // 1. Embedding + layer 0 standard RMSNorm (zero_centered = false)
@@ -69,15 +68,8 @@ impl Qwen3Runtime {
             let lw = &self.weights.layers[i];
             let kv = &self.kv_states[i];
 
-            ops::linear_bf16(
-                &self.ctx,
-                &self.norm_buf,
-                &lw.qkv_proj,
-                &self.proj_buf,
-                rows,
-                attn_packed,
-                c.hidden_size,
-            )?;
+            lw.qkv_proj
+                .forward(&self.ctx, &self.norm_buf, &self.proj_buf, rows)?;
             ops::qkv_norm_rope_kv_write_bf16(
                 &self.ctx,
                 &self.proj_buf,
@@ -137,15 +129,8 @@ impl Qwen3Runtime {
                     attn_scale,
                 )?;
             }
-            ops::linear_bf16(
-                &self.ctx,
-                &self.mid_buf,
-                &lw.o_proj,
-                &self.hidden_b,
-                rows,
-                c.hidden_size,
-                c.num_attn_heads * c.head_dim,
-            )?;
+            lw.o_proj
+                .forward(&self.ctx, &self.mid_buf, &self.hidden_b, rows)?;
 
             ops::fused_add_rmsnorm_bf16(
                 &self.ctx,
@@ -159,15 +144,8 @@ impl Qwen3Runtime {
                 false,
             )?;
 
-            ops::linear_bf16(
-                &self.ctx,
-                &self.norm_buf,
-                &lw.mlp_gate_up,
-                &self.proj_buf,
-                rows,
-                2 * c.intermediate_size,
-                c.hidden_size,
-            )?;
+            lw.mlp_gate_up
+                .forward(&self.ctx, &self.norm_buf, &self.proj_buf, rows)?;
             ops::silu_mul_bf16(
                 &self.ctx,
                 &self.proj_buf,
@@ -175,15 +153,8 @@ impl Qwen3Runtime {
                 rows,
                 c.intermediate_size,
             )?;
-            ops::linear_bf16(
-                &self.ctx,
-                &self.mid_buf,
-                &lw.mlp_down,
-                &self.hidden_b,
-                rows,
-                c.hidden_size,
-                c.intermediate_size,
-            )?;
+            lw.mlp_down
+                .forward(&self.ctx, &self.mid_buf, &self.hidden_b, rows)?;
 
             let next_norm = if i + 1 < c.num_layers {
                 &self.weights.layers[i + 1].input_norm

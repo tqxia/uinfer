@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use crate::cuda::SampleRow;
-use crate::cuda::{ops, set_device, CudaCtx, GpuBuffer};
+use crate::cuda::{ops, set_device, CudaCtx, GpuBuffer, WeightFormat};
 use crate::error::{require_kind, Error, ErrorKind, Result};
 use crate::models;
 
@@ -211,9 +211,18 @@ pub struct Model {
 
 impl Model {
     pub fn load(model_dir: impl AsRef<Path>, device_id: i32) -> Result<Arc<Self>> {
+        Self::load_with_format(model_dir, device_id, WeightFormat::Bf16)
+    }
+
+    /// Load a BF16 checkpoint and optionally compress its block projections on the GPU.
+    pub fn load_with_format(
+        model_dir: impl AsRef<Path>,
+        device_id: i32,
+        format: WeightFormat,
+    ) -> Result<Arc<Self>> {
         let dir = model_dir.as_ref().to_path_buf();
         set_device(device_id)?;
-        let backend = models::load_backend(&dir)?;
+        let backend = models::load_backend(&dir, format)?;
         Ok(Arc::new(Self {
             backend,
             model_dir: dir,

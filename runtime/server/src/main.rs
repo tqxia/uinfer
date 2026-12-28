@@ -22,6 +22,7 @@ Options:
   --max-queued-requests N   Max queued requests (default: 64)
   --served-model-name NAME  Model ID exposed in /v1/models
   --disable-cuda-graph      Disable CUDA Graph capture for decode
+  --weight-format NAME        Transformer weights: bf16 (default), fp8, int8
   --device N                CUDA device index (default: 0)
 ";
 
@@ -78,6 +79,10 @@ fn parse_options(args: &[String]) -> Result<CliOptions> {
             }
             "--served-model-name" => {
                 opts.engine.served_model_name = Some(next(i)?.to_string());
+                i += 2;
+            }
+            "--weight-format" => {
+                opts.engine.weight_format = next(i)?.parse()?;
                 i += 2;
             }
             "--device" => {

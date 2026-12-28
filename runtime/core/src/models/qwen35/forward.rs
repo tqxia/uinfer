@@ -94,15 +94,7 @@ impl Qwen35Runtime {
                         conv, recurrent, ..
                     },
                 ) => {
-                    ops::linear_bf16(
-                        &self.ctx,
-                        &self.norm_buf,
-                        in_proj,
-                        &self.proj_buf,
-                        rows,
-                        gdn_packed,
-                        c.hidden_size,
-                    )?;
+                    in_proj.forward(&self.ctx, &self.norm_buf, &self.proj_buf, rows)?;
                     let qkv_ptr = self.proj_buf.ptr();
                     let b_ptr = self.proj_buf.offset_ptr((gdn_qkv + gdn_val) * 2);
                     let a_ptr = self
@@ -147,15 +139,7 @@ impl Qwen35Runtime {
                         gdn_qkv,
                         c.rms_norm_eps,
                     )?;
-                    ops::linear_bf16(
-                        &self.ctx,
-                        &self.mid_buf,
-                        out_proj,
-                        &self.hidden_b,
-                        rows,
-                        c.hidden_size,
-                        gdn_val,
-                    )?;
+                    out_proj.forward(&self.ctx, &self.mid_buf, &self.hidden_b, rows)?;
                 }
                 (
                     Qwen35MixerWeights::FullAttention {
@@ -168,15 +152,7 @@ impl Qwen35Runtime {
                         k_cache, v_cache, ..
                     },
                 ) => {
-                    ops::linear_bf16(
-                        &self.ctx,
-                        &self.norm_buf,
-                        qkv_proj,
-                        &self.proj_buf,
-                        rows,
-                        attn_packed,
-                        c.hidden_size,
-                    )?;
+                    qkv_proj.forward(&self.ctx, &self.norm_buf, &self.proj_buf, rows)?;
                     ops::qkv_norm_rope_kv_write_bf16(
                         &self.ctx,
                         &self.proj_buf,
@@ -236,15 +212,7 @@ impl Qwen35Runtime {
                             attn_scale,
                         )?;
                     }
-                    ops::linear_bf16(
-                        &self.ctx,
-                        &self.mid_buf,
-                        o_proj,
-                        &self.hidden_b,
-                        rows,
-                        c.hidden_size,
-                        c.num_attn_heads * c.head_dim,
-                    )?;
+                    o_proj.forward(&self.ctx, &self.mid_buf, &self.hidden_b, rows)?;
                 }
                 _ => unreachable!("mismatched Qwen3.5 layer kind and state"),
             }
@@ -261,15 +229,8 @@ impl Qwen35Runtime {
                 true,
             )?;
 
-            ops::linear_bf16(
-                &self.ctx,
-                &self.norm_buf,
-                &lw.mlp_gate_up,
-                &self.proj_buf,
-                rows,
-                2 * c.intermediate_size,
-                c.hidden_size,
-            )?;
+            lw.mlp_gate_up
+                .forward(&self.ctx, &self.norm_buf, &self.proj_buf, rows)?;
             ops::silu_mul_bf16(
                 &self.ctx,
                 &self.proj_buf,
@@ -277,15 +238,8 @@ impl Qwen35Runtime {
                 rows,
                 c.intermediate_size,
             )?;
-            ops::linear_bf16(
-                &self.ctx,
-                &self.mid_buf,
-                &lw.mlp_down,
-                &self.hidden_b,
-                rows,
-                c.hidden_size,
-                c.intermediate_size,
-            )?;
+            lw.mlp_down
+                .forward(&self.ctx, &self.mid_buf, &self.hidden_b, rows)?;
 
             let next_norm = if i + 1 < c.num_layers {
                 &self.weights.layers[i + 1].input_norm

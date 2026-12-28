@@ -126,6 +126,31 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn uinfer_op_quantize_w8(
+        src: *const c_void,
+        dst: *mut c_void,
+        scales: *mut f32,
+        n: i32,
+        k: i32,
+        fp8: bool,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn uinfer_op_linear_w8a16(
+        x: *const c_void,
+        w: *const c_void,
+        scales: *const f32,
+        out: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        fp8: bool,
+        cublaslt_handle: *mut c_void,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn uinfer_op_embedding_lookup_bf16(
         embed_table: *const c_void,
         input_ids: *const i64,

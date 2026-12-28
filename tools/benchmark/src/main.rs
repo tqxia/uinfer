@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use serde::Serialize;
-use uinfer_core::{device_info, Model, Session, SessionConfig};
+use uinfer_core::{device_info, Model, Session, SessionConfig, WeightFormat};
 use uinfer_engine::{sampler::RequestRng, SamplingParams};
 
 const USAGE: &str = "\
@@ -29,6 +29,7 @@ Options:
   --runs N              Measured iterations per point (default: 5)
   --max-context N       KV cache capacity per slot (default: 2048)
   --prefill-chunk N     Prefill chunk width (default: 512)
+  --weight-format NAME  Transformer weights: bf16 (default), fp8, int8
   --device N            CUDA device index (default: 0)
   --no-graph            Run with CUDA Graphs disabled
   --compare-graph       Compare CUDA Graph OFF vs ON on the first (prompt, batch)
@@ -60,6 +61,7 @@ struct BenchPoint {
 #[derive(Debug, Serialize)]
 struct BenchReport {
     model_dir: String,
+    weight_format: WeightFormat,
     device_name: String,
     sm_major: i32,
     sm_minor: i32,
@@ -321,6 +323,7 @@ fn run() -> Result<(), String> {
     let mut runs = 5usize;
     let mut max_context = 2048usize;
     let mut prefill_chunk = 512usize;
+    let mut weight_format = WeightFormat::default();
     let mut device_id = 0i32;
     let mut enable_graph = true;
     let mut compare_graph = false;
@@ -342,6 +345,7 @@ fn run() -> Result<(), String> {
             "--runs" => runs = value(&mut args, flag)?,
             "--max-context" => max_context = value(&mut args, flag)?,
             "--prefill-chunk" => prefill_chunk = value(&mut args, flag)?,
+            "--weight-format" => weight_format = value(&mut args, flag)?,
             "--device" => device_id = value(&mut args, flag)?,
             "--no-graph" => enable_graph = false,
             "--compare-graph" => compare_graph = true,
@@ -377,12 +381,12 @@ fn run() -> Result<(), String> {
 
     let (device_name, sm_major, sm_minor) = device_info(device_id).expect("device_info");
     let t0 = Instant::now();
-    let model = Model::load(&model_dir, device_id).expect("load model");
+    let model = Model::load_with_format(&model_dir, device_id, weight_format).expect("load model");
     let load_ms = t0.elapsed().as_secs_f64() * 1e3;
     let weight_bytes = model.meta().total_weight_bytes;
 
     println!(
-        "Model: {} | Device: {device_name} (sm_{sm_major}{sm_minor}) | load={load_ms:.1} ms | weights={:.1} MB | decode_steps={decode_steps} warmup={warmup} runs={runs} sample_steps={sample_steps} seed={seed}",
+        "Model: {} | format={weight_format:?} | Device: {device_name} (sm_{sm_major}{sm_minor}) | load={load_ms:.1} ms | weights={:.1} MB | decode_steps={decode_steps} warmup={warmup} runs={runs} sample_steps={sample_steps} seed={seed}",
         model.meta().architecture, (weight_bytes as f64) / 1e6
     );
 
@@ -429,6 +433,7 @@ fn run() -> Result<(), String> {
     if let Some(path) = json_out {
         let report = BenchReport {
             model_dir: model_dir.display().to_string(),
+            weight_format,
             device_name,
             sm_major,
             sm_minor,

@@ -6,9 +6,10 @@ use std::path::Path;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::model::ModelBackend;
+use crate::WeightFormat;
 
 /// Inspect `config.json` and dispatch to the matching model family backend.
-pub fn load_backend(dir: &Path) -> Result<Box<dyn ModelBackend>> {
+pub fn load_backend(dir: &Path, format: WeightFormat) -> Result<Box<dyn ModelBackend>> {
     let cfg_path = dir.join("config.json");
     let raw = fs::read_to_string(&cfg_path).map_err(|e| {
         Error::with_kind(
@@ -28,8 +29,8 @@ pub fn load_backend(dir: &Path) -> Result<Box<dyn ModelBackend>> {
         .ok_or_else(|| Error::new("Missing model_type in config.json"))?;
 
     match model_type {
-        "qwen3_5" | "qwen3_5_text" => qwen35::Qwen35Backend::load(dir, &root),
-        "qwen3" => qwen3::Qwen3Backend::load(dir, &root),
+        "qwen3_5" | "qwen3_5_text" => qwen35::Qwen35Backend::load(dir, &root, format),
+        "qwen3" => qwen3::Qwen3Backend::load(dir, &root, format),
         other => Err(Error::new(format!(
             "Unsupported model_type {other:?} (supported: qwen3, qwen3_5, qwen3_5_text)"
         ))),

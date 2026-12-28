@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use uinfer_core::{device_info, Model, SampleRow, SessionConfig};
+use uinfer_core::{device_info, Model, SampleRow, SessionConfig, WeightFormat};
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
     model_dir: String,
+    #[serde(default)]
+    weight_format: WeightFormat,
     #[serde(default)]
     device_id: i32,
     #[serde(default = "default_max_batch")]
@@ -88,6 +90,7 @@ struct GreedyResult {
 
 #[derive(Debug, Serialize)]
 struct Summary {
+    weight_format: WeightFormat,
     device_name: String,
     sm_major: i32,
     sm_minor: i32,
@@ -121,7 +124,12 @@ fn main() {
         device_info(manifest.device_id).expect("cuda device_info");
 
     let t0 = Instant::now();
-    let model = Model::load(&manifest.model_dir, manifest.device_id).expect("load model");
+    let model = Model::load_with_format(
+        &manifest.model_dir,
+        manifest.device_id,
+        manifest.weight_format,
+    )
+    .expect("load model");
     let mut session = model
         .open_session(SessionConfig {
             max_batch: manifest.max_batch,
@@ -195,6 +203,7 @@ fn main() {
     }
 
     let summary = Summary {
+        weight_format: manifest.weight_format,
         device_name,
         sm_major,
         sm_minor,

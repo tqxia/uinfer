@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc;
-use uinfer_core::{device_info, Error, Model, Result, SessionConfig};
+use uinfer_core::{device_info, Error, Model, Result, SessionConfig, WeightFormat};
 
 use crate::metrics::EngineMetrics;
 use crate::scheduler::{PendingRequest, Scheduler, SchedulerConfig, SessionBackend};
@@ -13,6 +13,7 @@ use crate::types::{GenerateEvent, GenerateRequest, ModelInfo};
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub device_id: i32,
+    pub weight_format: WeightFormat,
     pub max_batch: usize,
     pub max_context: usize,
     pub max_prefill_chunk: usize,
@@ -26,6 +27,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             device_id: 0,
+            weight_format: WeightFormat::default(),
             max_batch: 8,
             max_context: 4096,
             max_prefill_chunk: 512,
@@ -93,7 +95,7 @@ pub struct Engine {
 impl Engine {
     pub fn start(model_dir: &Path, cfg: EngineConfig) -> Result<Self> {
         let (device_name, sm_major, sm_minor) = device_info(cfg.device_id)?;
-        let model = Model::load(model_dir, cfg.device_id)?;
+        let model = Model::load_with_format(model_dir, cfg.device_id, cfg.weight_format)?;
         let tokenizer = Arc::new(BundleTokenizer::load(
             model_dir,
             &model.meta().eos_token_ids,
